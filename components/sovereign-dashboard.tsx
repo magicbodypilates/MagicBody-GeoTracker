@@ -350,9 +350,9 @@ const tabMeta: Record<TabKey, { title: string; tooltip: string; details: string 
   },
   "Page Analytics": {
     title: "페이지·클릭 통계",
-    tooltip: "어느 페이지를 많이 보고 그 안에서 무엇을 눌렀는지, 우리 사이트가 직접 센 값으로 봅니다.",
+    tooltip: "어느 페이지를 많이 보고 그 안에서 무엇을 눌렀는지, 사이트 내부에서 직접 수집한 통계로 봅니다.",
     details:
-      "바깥 도구를 거치지 않고 사이트가 스스로 센 기록입니다. 로그인하지 않은 방문자도 포함하며 광고 차단 프로그램의 영향을 거의 받지 않습니다. 조회 수는 본 횟수이고 방문 수는 브라우저 탭 기준이라 두 값을 섞어 읽으면 안 됩니다. 오래된 기간은 날짜별 요약 기준으로 바뀌어 방문 수가 날짜별 합계가 되며, 그때는 화면에 그 사실이 함께 표시됩니다. 개인을 알아볼 수 있는 값(회원 번호·이름·연락처·유입 표시)은 저장 자체를 하지 않습니다. 조회 전용이며 파일 내려받기는 제공하지 않습니다. 최고관리자 전용.",
+      "외부 통계를 거치지 않고 사이트 내부에서 직접 수집한 통계입니다. 로그인하지 않은 방문자도 포함하며 광고 차단 프로그램의 영향을 거의 받지 않습니다.",
   },
   Abandoners: {
     // ⭐ 표시 제목만 "관심 고객"으로 통합했다(2026-08-09). **탭 키("Abandoners")는 그대로다** —
@@ -2640,10 +2640,10 @@ ${exampleJson}
       return <AttributionTab />;
     }
 
-    // 페이지·클릭 통계 — 상위 권한 전용(types.ts REGULAR_ADMIN_HIDDEN_TABS 등재).
-    // 탭 숨김은 편의일 뿐이고 진짜 게이트는 서버(middleware 401 · route requireAdmin 403 · .NET 열쇠 404)다.
+    // 페이지·클릭 통계 — 두 관리자 세션 모두에 연다(조회 경로 /api/page-analytics).
     if (activeTab === "Page Analytics") {
-      return <PageAnalyticsTab />;
+      // 기기·이동 흐름·읽는 기준 표는 자체 로그인 관리 세션에서만 보인다(그 밖에는 줄인 화면).
+      return <PageAnalyticsTab detailed={auth.kind === "admin"} />;
     }
 
     // ⚠️ 이름·전화번호를 표시하는 화면 — 최고관리자 전용(types.ts REGULAR_ADMIN_HIDDEN_TABS 등재).

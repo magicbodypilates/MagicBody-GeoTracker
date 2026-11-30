@@ -1,15 +1,13 @@
 /**
- * GET /api/admin/page-analytics — 페이지·클릭 통계 조회 (상위 권한 전용)
+ * GET /api/page-analytics — 페이지·클릭 통계 조회 (관리자 로그인 세션 공용)
  *   task_id: magicbody-page-click-analytics-2026-08-16 (plan-v2 §3-6 · Step 6)
  *
- * ⭐ 이 파일은 카드 클릭 라우트(app/api/admin/card-clicks/route.ts)와 **같은 구조·같은 인증**이다.
- *   새 인증 방식을 만들지 않았다.
- *
- * 권한 4층 (카드 클릭·이탈자 경로와 동일):
- *   1차 middleware `/api/admin/**` — 상위 권한 쿠키 없으면 401 (여기까지 못 온다)
- *   2차 본 라우트 requireAdmin  — 상위 권한 세션이 아니면 403 (심층 방어)
+ * 권한 4층:
+ *   1차 middleware `/api/**` — 관리자 로그인 쿠키(두 종류 중 하나)가 없으면 401
+ *   2차 본 라우트 세션 확인   — 세션이 없으면 401 (심층 방어)
  *   3차 .NET X-Retarget-Key    — 서버 전용 열쇠. 없으면 .NET 이 404
  *   4차 .NET AppID/AppKey      — 심층 방어 (⚠️ 공개 값이라 단독으론 자물쇠가 아니다)
+ *   기기 카드용 구글 애널리틱스 조회(ga4-device)는 화면이 전체 보기에서만 부르며 /api/admin 아래에 남아 있다.
  *
  * ⚠️ 이 응답에는 **개인식별자가 없다**(회원 번호·이름·연락처·IP·UTM 전부 저장 자체를 안 한다).
  *   그래도 카드 클릭 경로와 같은 겹을 그대로 유지한다 — 경로 라벨·집계도 영업 정보이고,
@@ -33,7 +31,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getSession, requireAdmin } from "@/lib/server/auth-guard";
+import { getSession } from "@/lib/server/auth-guard";
 import { postCmsPayment, type CmsPostError } from "@/lib/server/cms-api";
 import {
   normalizePageViewStats,
@@ -97,15 +95,20 @@ const rateBucket = new Map<string, number[]>();
 function rateLimited(key: string): boolean {
   const now = Date.now();
   const hits = (rateBucket.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
-  hits.push(now);
-  rateBucket.set(key, hits);
 
   if (rateBucket.size > 100) {
     for (const [k, v] of rateBucket) {
       if (v.every((t) => now - t >= RATE_WINDOW_MS)) rateBucket.delete(k);
     }
   }
-  return hits.length > RATE_MAX;
+  // 거절한 요청은 기록하지 않는다 — 막힌 동안 계속 쌓여 잠김이 풀리지 않는 것을 막는다.
+  if (hits.length >= RATE_MAX) {
+    rateBucket.set(key, hits);
+    return true;
+  }
+  hits.push(now);
+  rateBucket.set(key, hits);
+  return false;
 }
 
 /** CmsPostError → HTTP status + error code (카드 클릭 라우트와 동일 매핑). */
@@ -132,12 +135,12 @@ export async function GET(req: NextRequest) {
   const correlationId =
     globalThis.crypto?.randomUUID?.() ?? `cid-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-  // 2차 게이트 — 상위 권한 세션만.
+  // 2차 게이트 — 관리자 로그인 세션(두 종류 모두)만.
   const session = await getSession();
-  const guard = requireAdmin(session);
-  if (guard) return withNoStore(guard);
+  if (!session) return withNoStore(NextResponse.json({ error: "unauthorized" }, { status: 401 }));
 
-  if (rateLimited(session?.kind ?? "anon")) {
+  // 속도 제한은 사람 단위 — 여러 관리자가 한 버킷을 나눠 쓰다 서로 막히지 않게.
+  if (rateLimited(session.kind === "user" ? `user:${session.uid}` : session.kind)) {
     console.warn(`[page-analytics] rate limited (cid=${correlationId})`);
     return withNoStore(NextResponse.json({ error: "rate_limited", correlationId }, { status: 429 }));
   }

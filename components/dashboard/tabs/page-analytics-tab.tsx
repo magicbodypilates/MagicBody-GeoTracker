@@ -1,8 +1,9 @@
 /**
- * 페이지·클릭 통계 (상위 권한 전용)
+ * 페이지·클릭 통계
+ *   detailed=false(기본)면 기기 카드·화면 방문 기기·기기 전환·표 ① 안내문·이동 흐름 표·읽는 기준을 그리지 않는다.
  *   task_id: magicbody-page-click-analytics-2026-08-16 (plan-v2 §3-7 · Step 7)
  *
- * 데이터: /api/admin/page-analytics?view=pages|clicks
+ * 데이터: /api/page-analytics?view=pages|clicks
  *   계약 정본은 lib/server/page-analytics-normalize.ts 머리말이다. 여기서는 그 계약을 화면으로만 옮긴다.
  *
  * ⭐ 여기서 틀리면 사장님이 잘못된 숫자를 보신다 — 다섯 가지
@@ -238,7 +239,7 @@ function useRcPageSections(enabled: boolean): { id: string; title: string }[] | 
     const ac = new AbortController();
     void (async () => {
       try {
-        const res = await fetch("/api/admin/page-analytics/rc-sections", { signal: ac.signal, cache: "no-store" });
+        const res = await fetch(`${BP}/api/page-analytics/rc-sections`, { signal: ac.signal, cache: "no-store" });
         if (!res.ok) return;
         const body = (await res.json()) as { sections?: unknown };
         if (!Array.isArray(body.sections)) return;
@@ -372,7 +373,7 @@ async function fetchAnalytics<T>(
   const qs = new URLSearchParams(params).toString();
   let res: Response;
   try {
-    res = await fetch(`${BP}/api/admin/page-analytics?${qs}`, {
+    res = await fetch(`${BP}/api/page-analytics?${qs}`, {
       credentials: "include",
       signal,
     });
@@ -572,7 +573,7 @@ function DeltaCell({ current, previous }: { current: number; previous: number | 
 
 /* ── 본체 ────────────────────────────────────────────────────────────────── */
 
-export function PageAnalyticsTab() {
+export function PageAnalyticsTab({ detailed = false }: { detailed?: boolean } = {}) {
   // ⭐ 처음 열면 "전체 기간"이 기본값이다 — 사장님이 매번 골라야 하는 번거로움을 없앤다.
   const [mode, setMode] = useState<RangeMode>("all");
   const [customFrom, setCustomFrom] = useState<string>(() => kstDateBefore(30));
@@ -827,9 +828,9 @@ export function PageAnalyticsTab() {
 
       {/* ── 머리말 ───────────────────────────────────────────────────── */}
       <div className="rounded-lg border border-th-accent/30 bg-th-accent-soft p-4">
-        <h3 className="text-base font-semibold text-th-text">우리 사이트가 직접 센 값입니다</h3>
+        <h3 className="text-base font-semibold text-th-text">사이트 내부에서 직접 수집한 통계입니다</h3>
         <p className="mt-1 text-[11px] leading-relaxed text-th-text-secondary">
-          바깥 도구를 거치지 않고 사이트가 스스로 센 기록입니다. 로그인하지 않은 방문자도 포함하며,
+          외부 통계를 거치지 않습니다. 로그인하지 않은 방문자도 포함하며,
           광고 차단 프로그램의 영향을 거의 받지 않습니다.
           {stats?.collectionStartedAt && (
             <> 기록은 <strong className="text-th-text">{fmtDate(stats.collectionStartedAt)}부터</strong> 쌓입니다.</>
@@ -883,6 +884,14 @@ export function PageAnalyticsTab() {
         <FailBox />
       ) : (
         <>
+          {/* 새 기간 조회는 몇 초 걸린다 — 그동안 이전 기간 숫자가 지금 값처럼 읽히지 않게 알리고 흐리게 둔다. */}
+          {busy && (
+            <Notice tone="info">
+              <strong className="text-th-text">고르신 기간의 숫자를 불러오는 중입니다.</strong> 몇 초 걸릴 수
+              있으며, 아래 흐리게 보이는 숫자는 아직 이전 기간의 값입니다.
+            </Notice>
+          )}
+          <div className={`space-y-5 transition-opacity ${busy ? "opacity-40" : ""}`} aria-busy={busy}>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             <SummaryCard
               label="총 조회 수"
@@ -897,7 +906,7 @@ export function PageAnalyticsTab() {
             <SummaryCard
               label="총 클릭 수"
               value={fmtInt(summary.clickCount)}
-              hint="콘텐츠 카드(강의·영상 후기 등)·신청·상담 버튼·외부로 나간 링크를 누른 횟수입니다. 상단 메뉴·푸터 클릭은 이번 개편 전 기록에는 모든 화면의 클릭이, 개편 뒤에는 오프라인 정규과정 화면의 클릭만 들어 있습니다. 상담 버튼은 모든 화면에서 셉니다."
+              hint="콘텐츠 카드(강의·영상 후기 등)·신청·상담 버튼·외부로 나간 링크를 누른 횟수입니다. 상단 메뉴·푸터 클릭은 오프라인 정규과정 화면에서만 셉니다."
             />
             <SummaryCard
               strong
@@ -914,7 +923,7 @@ export function PageAnalyticsTab() {
           </div>
 
           {/* ── 어떤 기기로 보나 (서버가 기기 칸을 줄 때만) ──────────── */}
-          {stats.devices && (
+          {detailed && stats.devices && (
             <DeviceCard
               devices={stats.devices}
               dataSource={stats.dataSource}
@@ -934,18 +943,20 @@ export function PageAnalyticsTab() {
                 onToggleRow={(k) => setOpenRow((prev) => (prev === k ? "" : k))}
                 rangeParams={rangeParams}
                 excludeInternal={excludeInternal}
+                detailed={detailed}
               />
 
               {/* ⭐ 게시물 순위는 위 표에서 화면을 펼쳤을 때 그 안에 나온다(2026-08-17).
                      첫 목록에 게시물을 모두 뿌리면 화면 구분이 안 되고 순위도 정리되지 않는다. */}
 
               {/* ── 표 ② 어디에서 어디로 갔나 ─────────────────────── */}
-              <FlowsTable rows={stats.flows} />
+              {detailed && <FlowsTable rows={stats.flows} />}
             </>
           )}
 
           {/* ── 숫자를 읽는 기준(해당할 때만) ────────────────────── */}
-          <ReadingNotes stats={stats} />
+          {detailed && <ReadingNotes stats={stats} />}
+          </div>
         </>
       )}
     </div>
@@ -960,17 +971,19 @@ function PagesTable({
   onToggleRow,
   rangeParams,
   excludeInternal,
+  detailed,
 }: {
   stats: PageStats;
   openRow: string;
   onToggleRow: (key: string) => void;
   rangeParams: Record<string, string>;
   excludeInternal: boolean;
+  detailed: boolean;
 }) {
   const showDevice = stats.devices !== null;
   return (
     <div className="rounded-lg border border-th-border bg-th-card p-4">
-      <div className="mb-1 flex flex-wrap items-baseline gap-2">
+      <div className={`${detailed ? "mb-1" : "mb-3"} flex flex-wrap items-baseline gap-2`}>
         <h3 className="text-base font-semibold text-th-text">어느 화면을 많이 보나</h3>
         <span className="text-[11px] text-th-text-muted">{stats.pages.length}줄</span>
         {stats.pagesTruncated && (
@@ -979,13 +992,15 @@ function PagesTable({
           </span>
         )}
       </div>
-      <p className="mb-3 text-[11px] leading-relaxed text-th-text-muted">
-        메뉴에 있는 <strong className="text-th-text">화면 이름</strong>으로만 묶어 보여줍니다. 줄을 누르면 그
-        화면에서 <strong className="text-th-text">무엇을 눌렀는지</strong>와{" "}
-        <strong className="text-th-text">어떤 글을 많이 봤는지</strong>가 바로 아래에 펼쳐집니다. 블로그 글·후기
-        같은 낱개 글은 여기에 따로 나오지 않고 그 화면 안에 들어 있습니다. 조회 수는 본 횟수, 방문 수는 브라우저
-        탭 수입니다 — 두 값을 섞어 읽지 마세요.
-      </p>
+      {detailed && (
+        <p className="mb-3 text-[11px] leading-relaxed text-th-text-muted">
+          메뉴에 있는 <strong className="text-th-text">화면 이름</strong>으로만 묶어 보여줍니다. 줄을 누르면 그
+          화면에서 <strong className="text-th-text">무엇을 눌렀는지</strong>와{" "}
+          <strong className="text-th-text">어떤 글을 많이 봤는지</strong>가 바로 아래에 펼쳐집니다. 블로그 글·후기
+          같은 낱개 글은 여기에 따로 나오지 않고 그 화면 안에 들어 있습니다. 조회 수는 본 횟수, 방문 수는 브라우저
+          탭 수입니다 — 두 값을 섞어 읽지 마세요.
+        </p>
+      )}
 
       {/* 가로로 미는 영역: 왼쪽 시작 여백만 두고 오른쪽 여백은 0 — 마지막 칸이 잘려 보이지 않게. */}
       <div className="-mx-4 overflow-x-auto pl-4">
@@ -1041,6 +1056,7 @@ function PagesTable({
                   rangeParams={rangeParams}
                   excludeInternal={excludeInternal}
                   showDevice={showDevice}
+                  detailed={detailed}
                 />
               );
             })}
@@ -1059,6 +1075,7 @@ function PageRowGroup({
   rangeParams,
   excludeInternal,
   showDevice,
+  detailed,
 }: {
   row: PageRow;
   rowId: string;
@@ -1067,6 +1084,7 @@ function PageRowGroup({
   rangeParams: Record<string, string>;
   excludeInternal: boolean;
   showDevice: boolean;
+  detailed: boolean;
 }) {
   const panelId = `clicks-${rowId.replace(/\W/g, "_")}`;
   return (
@@ -1135,6 +1153,7 @@ function PageRowGroup({
               pathParam={row.pathParam}
               rangeParams={rangeParams}
               excludeInternal={excludeInternal}
+              detailed={detailed}
             />
           </td>
         </tr>
@@ -1177,11 +1196,13 @@ function ClickPanel({
   pathParam,
   rangeParams,
   excludeInternal,
+  detailed,
 }: {
   routeName: string;
   pathParam: string;
   rangeParams: Record<string, string>;
   excludeInternal: boolean;
+  detailed: boolean;
 }) {
   const [data, setData] = useState<ClickStats | null>(null);
   const [error, setError] = useState("");
@@ -1271,7 +1292,7 @@ function ClickPanel({
       ) : (
         <>
           {/* ── 이 화면 방문 기기 (서버가 기기 칸을 줄 때만) ── */}
-          {hasDevices && pageDeviceParts.length > 0 && (
+          {detailed && hasDevices && pageDeviceParts.length > 0 && (
             <p className="text-sm text-th-text-secondary">
               이 화면 방문 기기:{" "}
               {pageDeviceParts.map((x, i) => (
@@ -1291,7 +1312,7 @@ function ClickPanel({
           />
 
           {/* ── 상단 소개영상 — 어디까지 봤나 (소개영상 줄이 있을 때만 · 2026-11-09) ── */}
-          {hasDevices && (introRows.length > 0 || withAreas) && (
+          {detailed && hasDevices && (introRows.length > 0 || withAreas) && (
             <DeviceSwitch
               value={activeFilter}
               onChange={setDeviceFilter}
@@ -1355,14 +1376,20 @@ function ClickPanel({
                 셉니다.{" "}
                 {routeName === COMMON_AREA_ROUTE
                   ? "이 화면은 상단 메뉴·푸터 클릭도 함께 셉니다."
-                  : "상단 메뉴·푸터 클릭은 오프라인 정규과정 화면에서만 세고, 상담 버튼은 모든 화면에서 셉니다."}{" "}
-                사이트 안에서 다른 화면으로 이동한 것은 아래{" "}
-                {data.nextPages !== null ? (
-                  <>&lsquo;이 화면 다음에 간 화면&rsquo;</>
-                ) : (
-                  <>&lsquo;어디에서 어디로 갔나&rsquo;</>
+                  : "상단 메뉴·푸터 클릭은 오프라인 정규과정 화면에서만 세고, 상담 버튼은 모든 화면에서 셉니다."}
+                {/* 이동 흐름 표를 그리지 않는 화면에서는 그 표를 가리키는 문장을 뺀다. */}
+                {(data.nextPages !== null || detailed) && (
+                  <>
+                    {" "}사이트 안에서 다른 화면으로 이동한 것은 아래{" "}
+                    {data.nextPages !== null ? (
+                      <>&lsquo;이 화면 다음에 간 화면&rsquo;</>
+                    ) : (
+                      <>&lsquo;어디에서 어디로 갔나&rsquo;</>
+                    )}
+                    에 들어갑니다.
+                  </>
                 )}
-                에 들어갑니다.)
+                )
               </p>
             ) : (
               <>

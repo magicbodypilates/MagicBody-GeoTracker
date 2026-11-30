@@ -14,8 +14,8 @@
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
  * ── 두 가지 호출 ────────────────────────────────────────────────────────────
- *   GET /api/admin/page-analytics?view=pages&lookbackDays=30&excludeInternal=true
- *   GET /api/admin/page-analytics?view=clicks&route=blog&lookbackDays=30
+ *   GET /api/page-analytics?view=pages&lookbackDays=30&excludeInternal=true
+ *   GET /api/page-analytics?view=clicks&route=blog&lookbackDays=30
  *
  * ╔══════════════════════════════════════════════════════════════════════════╗
  * ║  ⭐ 2026-08-17 계약 변경 — 첫 목록은 **화면 단위**, 게시물은 드릴다운으로   ║

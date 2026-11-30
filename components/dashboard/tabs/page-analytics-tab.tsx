@@ -980,7 +980,7 @@ function PagesTable({
   excludeInternal: boolean;
   detailed: boolean;
 }) {
-  const showDevice = stats.devices !== null;
+  const showDevice = detailed && stats.devices !== null;
   return (
     <div className="rounded-lg border border-th-border bg-th-card p-4">
       <div className={`${detailed ? "mb-1" : "mb-3"} flex flex-wrap items-baseline gap-2`}>
@@ -1281,7 +1281,10 @@ function ClickPanel({
   const pageDeviceParts = data ? deviceVisitParts(data.devices) : [];
 
   return (
-    <div className="space-y-4 border-l-2 border-th-accent/50 px-4 py-3">
+    // 일반 보기는 펼친 화면 안 작은 부연설명(줄 간격 넓은 회색 문단)을 모두 숨긴다. 경고 상자·빈 결과 안내는 남는다.
+    <div
+      className={`space-y-4 border-l-2 border-th-accent/50 px-4 py-3 ${detailed ? "" : "[&_p.leading-relaxed]:hidden"}`}
+    >
       {!loaded ? (
         <SkeletonBox />
       ) : !data ? (
@@ -1372,24 +1375,23 @@ function ClickPanel({
 
             {clickItems.length === 0 ? (
               <p className="py-3 text-[11px] text-th-text-muted">
-                이 기간 동안 이 화면에서 눌린 자리가 없습니다. (콘텐츠 카드·신청·상담 버튼과 외부로 나간 링크를
+                이 기간 동안 이 화면에서 클릭 기록이 없습니다.
+                {detailed && (
+                <>
+                {" "}(콘텐츠 카드·신청·상담 버튼과 외부로 나간 링크를
                 셉니다.{" "}
                 {routeName === COMMON_AREA_ROUTE
                   ? "이 화면은 상단 메뉴·푸터 클릭도 함께 셉니다."
                   : "상단 메뉴·푸터 클릭은 오프라인 정규과정 화면에서만 세고, 상담 버튼은 모든 화면에서 셉니다."}
-                {/* 이동 흐름 표를 그리지 않는 화면에서는 그 표를 가리키는 문장을 뺀다. */}
-                {(data.nextPages !== null || detailed) && (
-                  <>
-                    {" "}사이트 안에서 다른 화면으로 이동한 것은 아래{" "}
-                    {data.nextPages !== null ? (
-                      <>&lsquo;이 화면 다음에 간 화면&rsquo;</>
-                    ) : (
-                      <>&lsquo;어디에서 어디로 갔나&rsquo;</>
-                    )}
-                    에 들어갑니다.
-                  </>
+                {" "}사이트 안에서 다른 화면으로 이동한 것은 아래{" "}
+                {data.nextPages !== null ? (
+                  <>&lsquo;이 화면 다음에 이동한 화면&rsquo;</>
+                ) : (
+                  <>&lsquo;어디에서 어디로 갔나&rsquo;</>
                 )}
-                )
+                에 들어갑니다.)
+                </>
+                )}
               </p>
             ) : (
               <>
@@ -1397,7 +1399,7 @@ function ClickPanel({
                   <table className="w-full min-w-[560px] text-xs">
                     <thead>
                       <tr className="border-b border-th-border text-left text-th-text-muted">
-                        <th className="py-1.5 pr-2">누른 자리</th>
+                        <th className="py-1.5 pr-2">클릭 항목</th>
                         <th className="py-1.5 pr-3 text-right">클릭 수</th>
                         <th className="py-1.5 pr-3 text-right" title="한 번이라도 누른 방문 수입니다.">
                           클릭한 방문
@@ -1408,7 +1410,7 @@ function ClickPanel({
                         >
                           이 화면을 본 방문 중
                         </th>
-                        <th className="py-1.5 pr-4">종류</th>
+                        {detailed && <th className="py-1.5 pr-4">종류</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -1441,9 +1443,11 @@ function ClickPanel({
                           <td className="py-1.5 pr-3 text-right font-mono text-th-text-secondary">
                             {fmtPct(it.clickRate)}
                           </td>
-                          <td className="py-1.5 pr-4 text-th-text-muted">
-                            {it.contentKind ?? CLICK_KIND_LABEL[it.clickKind]}
-                          </td>
+                          {detailed && (
+                            <td className="py-1.5 pr-4 text-th-text-muted">
+                              {it.contentKind ?? CLICK_KIND_LABEL[it.clickKind]}
+                            </td>
+                          )}
                         </tr>
                       ))}
                     </tbody>
@@ -1465,7 +1469,7 @@ function ClickPanel({
                 )}
                 {/* 지난 기록의 외부 링크 줄은 숨기지 않는다 — 그 클릭이 상단 메뉴·푸터에서 났는지 기록에 남아 있지 않다
                     (검수 D1 · 계획 승인 때 사장님께 고지). 오프라인 정규과정은 원래 상단 메뉴·푸터 클릭을 세므로 안내가 필요 없다. */}
-                {routeName !== COMMON_AREA_ROUTE && clickItems.some((i) => i.clickKind === "external_link") && (
+                {detailed && routeName !== COMMON_AREA_ROUTE && clickItems.some((i) => i.clickKind === "external_link") && (
                   <p className="mt-1 text-[11px] leading-relaxed text-th-text-muted">
                     ⓘ 이번 개편 전 기록의 외부 링크 줄에는 상단 메뉴·푸터에서 누른 것이 섞여 있습니다. 상담 버튼은
                     외부 링크가 아니라 &lsquo;상담·문의 버튼(카카오톡 채널)&rsquo; 줄로 모든 화면에서 셉니다.
@@ -1718,7 +1722,7 @@ function NextPagesTable({
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-baseline gap-2">
-        <h4 className="text-sm font-semibold text-th-text">이 화면 다음에 간 화면</h4>
+        <h4 className="text-sm font-semibold text-th-text">이 화면 다음에 이동한 화면</h4>
         {rows.length > 0 && <span className="text-[11px] text-th-text-muted">{rows.length}줄 · 이동 수 많은 순</span>}
         {truncated && (
           <span className="rounded border border-th-warning/50 bg-th-warning-soft px-1.5 py-px text-[10px] text-th-text-secondary">
@@ -1734,7 +1738,7 @@ function NextPagesTable({
           <table className="w-full min-w-[560px] text-xs">
             <thead>
               <tr className="border-b border-th-border text-left text-th-text-muted">
-                <th className="py-1.5 pr-2">간 화면</th>
+                <th className="py-1.5 pr-2">이동 화면</th>
                 <th className="py-1.5 pr-3 text-right">이동 수</th>
                 <th className="py-1.5 pr-3 text-right" title="그 화면으로 한 번이라도 옮긴 방문 수입니다.">
                   이동한 방문

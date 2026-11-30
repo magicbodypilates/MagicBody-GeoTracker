@@ -361,6 +361,6 @@ export function tabsForRole(role: number): readonly TabKey[] {
   if (role === 0) return tabs;
   const visible = tabs.filter((t) => !REGULAR_ADMIN_HIDDEN_TABS.includes(t) && t !== "Page Analytics");
   // 일반 보기에서는 페이지·클릭 통계를 자동화 바로 아래에 둔다(2026-11-30 요청).
-  const at = visible.indexOf("Automation");
-  return at < 0 ? [...visible, "Page Analytics"] : [...visible.slice(0, at + 1), "Page Analytics", ...visible.slice(at + 1)];
+  const at = visible.indexOf("Prompt Hub");
+  return at < 0 ? [...visible, "Page Analytics"] : [...visible.slice(0, at), "Page Analytics", ...visible.slice(at)];
 }

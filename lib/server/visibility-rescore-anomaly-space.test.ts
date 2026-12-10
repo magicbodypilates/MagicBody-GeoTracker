@@ -602,3 +602,141 @@ describe("v18 잡 조합 — 소스 버전 10·12·14·17 → v18a (2026-11-19 A
     expect(checked).toBeGreaterThan(2000);
   });
 });
+
+describe("v19 잡 조합 — 소스 버전 18(v18a) → v19a (2026-12-10)", () => {
+  /**
+   * 일반 질의에서 v18a 로 저장 점수를 만들고(본문 언급 수 포함), 소개 순서(null·1～3·4 이상)를 목표 입력에
+   * 넣어 v19 가 늘 resolved 로 풀리고 기대값과 같은지 본다. 1순위 플래그는 저장 점수에서 역산된다.
+   * 두 판정 경로(옛 판정 · 저장 증거)는 신호 조합으로 덮는다 — 옛 판정은 언론·소셜이 늘 거짓인 경우다.
+   */
+  it("입력 전수에서 항상 resolved · 목표가 v19a 기대값과 일치", () => {
+    const job = RESCORE_JOBS.v19;
+    expect(job.targetSet).toBe("v19a");
+    expect(job.sourceVersions).toEqual([18]);
+    const declaredSetId = REPRO_SET_BY_VERSION[18];
+    expect(declaredSetId).toBe("v18a");
+    const t19 = SCORE_SETS.v19a.mentionTiers!;
+    const signals = [
+      { hasPressCitation: false, hasSocialCitation: false },
+      { hasPressCitation: true, hasSocialCitation: false },
+      { hasPressCitation: false, hasSocialCitation: true },
+      { hasPressCitation: true, hasSocialCitation: true },
+    ];
+    let checked = 0;
+    for (const rawBase of inputSpace()) {
+      if (rawBase.isBrandedQuery) continue;
+      if (rawBase.mentions > 0 && rawBase.sentiment === "not-mentioned") continue; // 수집 경로에서 생기지 않는 조합
+      if (rawBase.mentions === 0 && rawBase.sentiment !== "not-mentioned") continue;
+      for (const signal of signals) {
+        const proseOptions = rawBase.mentions > 0 ? [0, rawBase.mentions] : [0];
+        for (const proseMentions of proseOptions) {
+          const reproBase: BaseVisibilityInputs = { ...rawBase, ...signal, proseMentions };
+          for (const listRank of [null, 1, 3, 4, 7]) {
+            const targetBase: BaseVisibilityInputs = { ...reproBase, listRank };
+            for (const flags of RANKING_COMBOS) {
+              const storedScore = calcVisibilityWithSet({ ...reproBase, ...flags }, SCORE_SETS[declaredSetId]);
+              const res = resolveWithDiagnostics({
+                reproBase,
+                targetBase,
+                storedScore,
+                declaredSetId,
+                diagnosticSetIds: job.diagnosticSets,
+                targetSetId: job.targetSet,
+              });
+              if (res.status !== "resolved") {
+                throw new Error(`${res.status} — stored=${storedScore} prose=${proseMentions} rank=${listRank} base=${JSON.stringify(reproBase)}`);
+              }
+              let expected: number;
+              if (proseMentions === 0) {
+                const s = SCORE_SETS.v19a;
+                expected = Math.max(
+                  reproBase.hasBodyUrl ? s.genNoMentionBodyUrl : 0,
+                  reproBase.hasCitationOnly ? s.genNoMentionCitation : 0,
+                  reproBase.hasPressCitation ? s.genNoMentionPress! : 0,
+                  reproBase.hasSocialCitation ? s.genNoMentionSocial! : 0,
+                );
+                if (rawBase.mentions > 0) expected = Math.max(expected, t19.linkOnlyFloor);
+              } else if (flags.isTopRanked) {
+                expected = t19.topRanked;
+              } else if (rawBase.sentiment === "positive") {
+                expected = t19.positive;
+              } else if (rawBase.sentiment === "negative") {
+                expected = t19.negative;
+              } else {
+                expected = listRank !== null && listRank >= t19.lowerRankFrom! ? t19.neutralLowerRank! : t19.neutral;
+              }
+              expect(res.targetScore).toBe(expected);
+              checked += 1;
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(5000);
+  });
+
+  it("버전 19 저장 점수 60 은 중립 하위 순위에서만 나온다(브랜드명 질문 분기 포함) — 다음 재산출에서 다른 조합과 겹치지 않는다", () => {
+    const sources = new Set<string>();
+    for (const rawBase of inputSpace()) {
+      for (const hasPressCitation of [false, true])
+        for (const hasSocialCitation of [false, true])
+          for (const proseMentions of rawBase.mentions > 0 ? [0, rawBase.mentions] : [0])
+            for (const listRank of [null, 1, 3, 4, 7])
+              for (const flags of RANKING_COMBOS) {
+                const inp = { ...rawBase, hasPressCitation, hasSocialCitation, proseMentions, listRank, ...flags };
+                if (calcVisibilityWithSet(inp, SCORE_SETS.v19a) !== 60) continue;
+                sources.add(
+                  JSON.stringify({
+                    branded: rawBase.isBrandedQuery,
+                    prose: proseMentions > 0,
+                    top: flags.isTopRanked,
+                    neutralLike: rawBase.sentiment === "neutral" || rawBase.sentiment === "not-mentioned",
+                    lowRank: listRank !== null && listRank >= 4,
+                  }),
+                );
+              }
+    }
+    expect([...sources]).toEqual([JSON.stringify({ branded: false, prose: true, top: false, neutralLike: true, lowRank: true })]);
+    // 일반 질의 v19a 점수의 전체 값 집합 — 60·70 이 서로 다른 칸이라 순서 구분이 저장 점수에 남는다.
+    const values = new Set<number>();
+    for (const rawBase of inputSpace()) {
+      if (rawBase.isBrandedQuery) continue;
+      for (const proseMentions of rawBase.mentions > 0 ? [0, rawBase.mentions] : [0])
+        for (const listRank of [null, 5])
+          for (const flags of RANKING_COMBOS)
+            for (const hasPressCitation of [false, true])
+              for (const hasSocialCitation of [false, true])
+                values.add(calcVisibilityWithSet({ ...rawBase, proseMentions, listRank, hasPressCitation, hasSocialCitation, ...flags }, SCORE_SETS.v19a));
+    }
+    expect([...values].sort((a, b) => a - b)).toEqual([0, 20, 30, 40, 60, 70, 85, 95]);
+  });
+
+  it("버전 19 저장 점수 20 은 본문 이름 없는 경우(본문 URL·출처 인용·링크만, 언론·소셜 없음)에서만 나온다(브랜드명 질문 분기 포함)", () => {
+    const sources = new Set<string>();
+    let hits = 0;
+    for (const rawBase of inputSpace()) {
+      for (const hasPressCitation of [false, true])
+        for (const hasSocialCitation of [false, true])
+          for (const proseMentions of rawBase.mentions > 0 ? [0, rawBase.mentions] : [0])
+            for (const listRank of [null, 1, 4])
+              for (const flags of RANKING_COMBOS) {
+                const inp = { ...rawBase, hasPressCitation, hasSocialCitation, proseMentions, listRank, ...flags };
+                if (calcVisibilityWithSet(inp, SCORE_SETS.v19a) !== 20) continue;
+                hits += 1;
+                sources.add(
+                  JSON.stringify({
+                    branded: rawBase.isBrandedQuery,
+                    prose: proseMentions > 0,
+                    urlOrCitationOrLinkOnly: rawBase.hasBodyUrl || rawBase.hasCitationOnly || rawBase.mentions > 0,
+                    press: hasPressCitation,
+                    social: hasSocialCitation,
+                  }),
+                );
+              }
+    }
+    expect(hits).toBeGreaterThan(0);
+    expect([...sources]).toEqual([
+      JSON.stringify({ branded: false, prose: false, urlOrCitationOrLinkOnly: true, press: false, social: false }),
+    ]);
+  });
+});

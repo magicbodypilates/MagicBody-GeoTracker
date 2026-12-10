@@ -87,6 +87,10 @@ export const SCORING_PROFILES: Record<ScoringSetSwitch, ScoringProfile> = {
   // (세트의 mentionTiers — calcVisibilityFromText 가 본문 언급을 따로 센다). "v17a" 로 되돌리면
   // 새 수집은 지금과 완전히 같게 버전 17 로 저장된다. 과거 행은 재산출 잡 v18 이 담당한다.
   v18a: { setId: "v18a", version: 18, applyOwnedCitationJudgment: true },
+  // v19a — 2026-12-10 사장님 결정. 판정은 v18a 와 같고, 감성 분류기가 같은 호출에서 낸 소개 순서
+  // (listRank)로 중립 소개 4번째 이하를 60 으로, 본문 URL·인용·링크만을 20 으로 매긴다. "v18a" 로
+  // 되돌리면 새 수집은 지금과 완전히 같게 버전 18 로 저장된다. 과거 행은 재산출 잡 v19 가 담당한다.
+  v19a: { setId: "v19a", version: 19, applyOwnedCitationJudgment: true },
 };
 
 export const DEFAULT_SCORING_SWITCH: ScoringSetSwitch = "v14a";
@@ -602,6 +606,8 @@ export async function buildAutoRunValues(
   );
   let isTopRanked = false;
   let isStronglyRecommended = false;
+  // 소개 순서 — 같은 분류 호출에서 함께 받는다(추가 호출 없음). v19a 의 중립 분기만 읽는다.
+  let listRank: number | null = null;
   if (sentiment !== "not-mentioned") {
     const llm = await classify({
       answerText,
@@ -613,6 +619,7 @@ export async function buildAutoRunValues(
       sentiment = guardSentiment(answerText, brandTerms, llm);
       isTopRanked = llm.isTopRanked;
       isStronglyRecommended = llm.isStronglyRecommended;
+      listRank = llm.listRank ?? null;
     }
   }
   // brand 명 검색 여부 — prompt 텍스트에 brand 별칭 중 하나라도 포함되면 branded query
@@ -669,6 +676,7 @@ export async function buildAutoRunValues(
     scoringProfile.setId,
     hasPressCitation,
     hasSocialCitation,
+    listRank,
   );
 
   return {
@@ -1031,7 +1039,7 @@ function findMentions(text: string, terms: string[]): string[] {
  * scoreSetId·hasPressCitation·hasSocialCitation 은 **선택 인자**(끝에 추가)다 — 기본값이
  * 예전 상수(CURRENT_SCORE_SET_ID="v14a"·신호 없음)와 정확히 같으므로, 이 인자들을 모르는
  * 기존 호출부(테스트 포함)는 인자를 그대로 두 채 동작이 완전히 같다(hasSocialCitation 은
- * 2026-09-23 v16a 도입과 함께 추가).
+ * 2026-09-23 v16a 도입과 함께 추가). listRank(소개 순서)도 같은 이유로 맨 끝 선택 인자(기본 null)다.
  */
 export function calcVisibilityFull(
   text: string,
@@ -1045,6 +1053,7 @@ export function calcVisibilityFull(
   scoreSetId: ScoreSetId = DEFAULT_SCORING_SWITCH,
   hasPressCitation: boolean = false,
   hasSocialCitation: boolean = false,
+  listRank: number | null = null,
 ): number {
   return calcVisibilityFromText(
     text,
@@ -1058,6 +1067,7 @@ export function calcVisibilityFull(
     SCORE_SETS[scoreSetId],
     hasPressCitation,
     hasSocialCitation,
+    listRank,
   );
 }
 

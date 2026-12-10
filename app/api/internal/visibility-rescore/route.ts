@@ -4,7 +4,12 @@
  * 대상 범위·소스 버전·목표 세트는 잡 레지스트리(lib/server/visibility-rescore-jobs.ts)의
  * 코드 상수로 고정하며 요청으로 변경할 수 없다. 요청은 잡 id 만 고른다.
  *
- * 저장 점수를 재현하는 플래그 조합을 열거해 목표 세트 점수를 결정한다(LLM 재분류 없음).
+ * 저장 점수를 재현하는 플래그 조합을 열거해 목표 세트 점수를 결정한다(감성·1순위는 재분류하지 않는다).
+ * 예외 하나 — 목표 세트가 소개 순서(listRank)로 점수가 갈리는 세트(v19a~)면, 순서에 따라 목표가
+ * 달라지는 행(중립 본문 언급)만 감성 분류기를 다시 불러 순서를 받는다(비용이 드는 외부 호출).
+ * 호출 수는 요청의 classifyLimit 로 제한하고, 계산만(dry-run) 요청은 기본 0회다. 미리 판정해 둔 순서는
+ * 요청의 listRanks(실행 스크립트가 순서 파일에서 읽어 싣는다)로 받아 분류기를 부르지 않고 쓴다.
+ * 잡이 listRankFromUtc 를 가지면 그보다 이른 행은 순서를 보지 않는다(중립 70 그대로).
  *
  * 모드
  *   meta      — DB 접근 없이 잡 정의·해시만 반환. 플레인 JS 스크립트가 날짜·해시를
@@ -75,6 +80,11 @@ import {
 import { getOwnedYoutubeVideoIds } from "@/lib/server/brand-youtube-videos";
 import { extractYoutubeVideoId, isOwnedYoutubeVideo } from "@/lib/server/youtube-video-match";
 import { collectThirdPartyCitationEvidence } from "@/lib/server/press-domain-match";
+import {
+  resolveListRanks,
+  type ListRankRequest,
+  type ListRankStats,
+} from "@/lib/server/list-rank-rescore";
 
 export const dynamic = "force-dynamic";
 
@@ -223,7 +233,49 @@ type ParsedBody = {
   cursor: Cursor | null;
   operationId: string | null;
   codeSha: string | null;
+  /**
+   * 소개 순서 판정(분류기 재호출) 상한 — 이 요청에서 허용하는 실제 호출 수. 생략하면 계산만(dry-run)
+   * 요청은 0(비용 없음), 저장(apply) 요청은 상한 없음. 소개 순서를 쓰지 않는 잡은 이 값을 읽지 않는다.
+   */
+  classifyLimit: number | undefined;
+  /**
+   * 미리 판정해 둔 소개 순서(행 id → 값). 실행 스크립트가 순서 파일(scripts/list-rank-file.mjs 형식)을
+   * 읽어 싣는다. 여기 있는 행은 분류기를 부르지 않는다 — 형식 오류 표시·공급자 불일치면 실패로 남긴다.
+   */
+  listRanks: Map<string, ListRankFileEntry> | null;
 };
+
+type ListRankFileEntry = { provider: string; listRank: number | null } | { invalid: true };
+
+/** listRanks 최대 항목 수 — scripts/list-rank-file.mjs 의 MAX_RANK_ENTRIES 와 같다. */
+const MAX_LIST_RANK_ENTRIES = 200_000;
+
+/** 요청의 listRanks → 지도. 모양이 하나라도 틀리면 null(요청 전체를 400 으로 거절한다). */
+function parseListRanksBody(raw: unknown): Map<string, ListRankFileEntry> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_LIST_RANK_ENTRIES) return null;
+  const map = new Map<string, ListRankFileEntry>();
+  for (const [id, v] of entries) {
+    if (!UUID_RE.test(id) || !v || typeof v !== "object") return null;
+    const o = v as Record<string, unknown>;
+    if (o.invalid === true) {
+      map.set(id.toLowerCase(), { invalid: true });
+      continue;
+    }
+    const rankOk =
+      o.listRank === null ||
+      (typeof o.listRank === "number" && Number.isInteger(o.listRank) && o.listRank >= 1);
+    if (!rankOk || typeof o.provider !== "string" || o.provider.length === 0 || o.provider.length > 40) {
+      return null;
+    }
+    map.set(id.toLowerCase(), { provider: o.provider, listRank: o.listRank as number | null });
+  }
+  return map;
+}
+
+/** classifyLimit 허용 최댓값 — 오타로 큰 수가 와도 의미 있는 범위 안에서만 받는다. */
+const MAX_CLASSIFY_LIMIT = 1_000_000;
 
 function parseBody(raw: unknown): ParsedBody | { error: string } {
   const body = (raw ?? {}) as Record<string, unknown>;
@@ -273,6 +325,23 @@ function parseBody(raw: unknown): ParsedBody | { error: string } {
       return { error: "invalid_code_sha" };
     }
   }
+  let classifyLimit: number | undefined;
+  if (body.classifyLimit !== undefined && body.classifyLimit !== null) {
+    if (
+      typeof body.classifyLimit !== "number" ||
+      !Number.isInteger(body.classifyLimit) ||
+      body.classifyLimit < 0 ||
+      body.classifyLimit > MAX_CLASSIFY_LIMIT
+    ) {
+      return { error: "invalid_classify_limit" };
+    }
+    classifyLimit = body.classifyLimit;
+  }
+  let listRanks: Map<string, ListRankFileEntry> | null = null;
+  if (body.listRanks !== undefined && body.listRanks !== null) {
+    listRanks = parseListRanksBody(body.listRanks);
+    if (listRanks === null) return { error: "invalid_list_ranks" };
+  }
 
   return {
     jobId: body.job,
@@ -284,6 +353,8 @@ function parseBody(raw: unknown): ParsedBody | { error: string } {
     cursor,
     operationId: (body.operationId as string | undefined) ?? null,
     codeSha: (body.codeSha as string | undefined) ?? null,
+    classifyLimit,
+    listRanks,
   };
 }
 
@@ -712,8 +783,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: parsed.error }, { status: 400 });
   }
 
-  const { jobId, meta, report, preflight, dryRun, batchSize, cursor, operationId, codeSha } =
-    parsed;
+  const {
+    jobId,
+    meta,
+    report,
+    preflight,
+    dryRun,
+    batchSize,
+    cursor,
+    operationId,
+    codeSha,
+    classifyLimit,
+    listRanks,
+  } = parsed;
   const job = RESCORE_JOBS[jobId];
   const startedAt = Date.now();
 
@@ -985,10 +1067,77 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 역산 · 목표 산출 ──
-    const targetUsesMentionTiers = SCORE_SETS[job.targetSet].mentionTiers !== undefined;
+    const targetSetDef = SCORE_SETS[job.targetSet];
+    const targetUsesMentionTiers = targetSetDef.mentionTiers !== undefined;
+    // 소개 순서로 점수가 갈리는 목표 세트(v19a~)면 그 기준 순위, 아니면 null(분류기를 부르지 않는다).
+    const lowerRankFrom =
+      targetSetDef.mentionTiers?.neutralLowerRank !== undefined
+        ? (targetSetDef.mentionTiers.lowerRankFrom ?? null)
+        : null;
+    const listRankFromMs =
+      job.listRankFromUtc !== undefined ? new Date(job.listRankFromUtc).getTime() : null;
+    // 순서 파일 반영 집계 — 파일 값을 쓴 행 · 파일 값이 실패 표시였거나 공급자가 맞지 않은 행 · 적용 시각 전이라 70 을 둔 행.
+    const rankFileStats = { fromFile: 0, fileRejected: 0, keptBeforeWindow: 0 };
+    const storedEvidenceFromMs =
+      job.storedEvidenceFromUtc !== undefined ? new Date(job.storedEvidenceFromUtc).getTime() : null;
     const anomalies: Anomaly[] = [];
-    const pending: (Change & { workspaceId: string })[] = [];
     let lastVisited: Cursor | null = cursor;
+
+    /**
+     * 행마다 자리 하나 — 결과 순서를 행 순서(created_at, id)와 같게 두기 위해서다. 소개 순서가 필요한
+     * 행은 분류기 결과를 받은 뒤(루프 밖에서 한꺼번에) 자리를 채운다.
+     */
+    type ResolveArgs = Parameters<typeof resolveWithDiagnostics>[0];
+    type RankSlot = {
+      row: TargetRow;
+      args: ResolveArgs;
+      newEvidence: {
+        citedOwnedVideoIds: string[];
+        citedPressDomains: string[];
+        citedSocialDomains: string[];
+      } | null;
+      requestIndex: number;
+    };
+    type Slot =
+      | { kind: "change"; change: Change & { workspaceId: string } }
+      | { kind: "needs-rank"; rank: RankSlot }
+      | { kind: "none" };
+    const slots: Slot[] = [];
+    const rankRequests: ListRankRequest[] = [];
+    // 미룬 행(분류기 실패·상한 초과·본문 밖·순서 파일 거부) — 적용하지 않고 소스 버전 그대로 남긴다.
+    const deferred: { id: string; reason: string }[] = [];
+
+    const toChange = (
+      row: TargetRow,
+      targetScore: number,
+      newEvidence: RankSlot["newEvidence"],
+    ): Change & { workspaceId: string } => ({
+      id: row.id,
+      workspaceId: row.workspaceId,
+      kstDate: toKstDateKey(row.createdAt),
+      provider: row.provider,
+      promptKey: promptKey(row.promptText),
+      before: row.visibilityScore,
+      after: targetScore,
+      fromVersion: row.scoreVersion,
+      toVersion: job.targetVersion,
+      // 증거 컬럼 동시 백필(계획 §5 Step 6) — newEvidence 가 있을 때만(v15) 싣는다.
+      ...(newEvidence ?? {}),
+    });
+
+    /** 재현·목표 산출 한 번 — 예외는 anomaly 로 바꾼다(null 반환). */
+    const safeResolve = (rowId: string, args: ResolveArgs) => {
+      try {
+        return resolveWithDiagnostics(args);
+      } catch (err) {
+        console.error(
+          `[visibility-rescore] run ${rowId} 처리 실패:`,
+          err instanceof Error ? err.message : "unknown",
+        );
+        anomalies.push({ id: rowId, reason: "error", matchedSets: [] });
+        return null;
+      }
+    };
 
     for (const row of targets) {
       lastVisited = { createdAtUs: row.createdAtUs, id: row.id };
@@ -1013,17 +1162,15 @@ export async function POST(req: NextRequest) {
       //      citations·소유 목록에서 새로 판정한다(deriveNewJudgmentRowInputs).
       //   3. 그 외(v11~v14) — targetBase === reproBase(같은 객체). D0 수정 이전과 동일.
       // job.storedEvidenceVersions(v18)는 1 을 행의 소스 버전 단위로 고른다 — 그 목록에 든
-      // 버전의 행만 1 의 경로, 나머지는 3 의 경로.
+      // 버전의 행만 1 의 경로, 나머지는 3 의 경로. job.storedEvidenceFromUtc(v19)는 행의 생성
+      // 시각으로 고른다 — 그 시각 이후 행만 1 의 경로, 이전 행은 3 의 경로.
       const useStoredEvidence =
         job.reproFromStoredEvidence === true ||
-        (job.storedEvidenceVersions?.includes(row.scoreVersion) ?? false);
+        (job.storedEvidenceVersions?.includes(row.scoreVersion) ?? false) ||
+        (storedEvidenceFromMs !== null && row.createdAt.getTime() >= storedEvidenceFromMs);
       let reproBase: BaseVisibilityInputs;
       let targetBase: BaseVisibilityInputs;
-      let newEvidence: {
-        citedOwnedVideoIds: string[];
-        citedPressDomains: string[];
-        citedSocialDomains: string[];
-      } | null = null;
+      let newEvidence: RankSlot["newEvidence"] = null;
       if (useStoredEvidence) {
         const stored = deriveStoredEvidenceRowInputs(row, ws);
         reproBase = stored.base;
@@ -1049,34 +1196,27 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // 단계 배점 목표 세트(v18a~) — 목표 계산에만 본문 언급 수(링크·칩·카드 형태를 뺀 언급)를
-      // 응답 원문에서 다시 센다. 재현(reproBase)은 그 점수를 만든 옛 세트라 이 값을 읽지 않는다.
-      if (targetUsesMentionTiers) {
+      // 단계 배점 세트(v18a~) — 본문 언급 수(링크·칩·카드 형태를 뺀 언급)를 응답 원문에서 다시 센다.
+      // 목표 세트가 단계 배점이면 목표 입력에, 행을 만든 세트가 단계 배점이면(v19 의 소스 v18a)
+      // 재현 입력에도 넣는다. 단계 배점이 아닌 세트는 이 값을 읽지 않는다.
+      const declaredUsesMentionTiers = SCORE_SETS[declaredSetId].mentionTiers !== undefined;
+      if (targetUsesMentionTiers || declaredUsesMentionTiers) {
         const answerText = row.answer ?? "";
-        targetBase = {
-          ...targetBase,
-          proseMentions: answerText ? deriveProseMentionInputs(answerText, ws.brandTerms).mentions : 0,
-        };
+        const proseMentions = answerText ? deriveProseMentionInputs(answerText, ws.brandTerms).mentions : 0;
+        if (targetUsesMentionTiers) targetBase = { ...targetBase, proseMentions };
+        if (declaredUsesMentionTiers) reproBase = { ...reproBase, proseMentions };
       }
 
-      let resolution;
-      try {
-        resolution = resolveWithDiagnostics({
-          reproBase,
-          targetBase,
-          storedScore: row.visibilityScore,
-          declaredSetId,
-          diagnosticSetIds: job.diagnosticSets,
-          targetSetId: job.targetSet,
-        });
-      } catch (err) {
-        console.error(
-          `[visibility-rescore] run ${row.id} 처리 실패:`,
-          err instanceof Error ? err.message : "unknown",
-        );
-        anomalies.push({ id: row.id, reason: "error", matchedSets: [] });
-        continue;
-      }
+      const args: ResolveArgs = {
+        reproBase,
+        targetBase,
+        storedScore: row.visibilityScore,
+        declaredSetId,
+        diagnosticSetIds: job.diagnosticSets,
+        targetSetId: job.targetSet,
+      };
+      const resolution = safeResolve(row.id, args);
+      if (!resolution) continue;
 
       if (resolution.status !== "resolved" || resolution.targetScore === null) {
         anomalies.push({
@@ -1087,20 +1227,118 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      pending.push({
-        id: row.id,
-        workspaceId: row.workspaceId,
-        kstDate: toKstDateKey(row.createdAt),
-        provider: row.provider,
-        promptKey: promptKey(row.promptText),
-        before: row.visibilityScore,
-        after: resolution.targetScore,
-        fromVersion: row.scoreVersion,
-        toVersion: job.targetVersion,
-        // 증거 컬럼 동시 백필(계획 §5 Step 6) — newEvidence 가 있을 때만(v15) 싣는다.
-        ...(newEvidence ?? {}),
-      });
+      // 소개 순서가 목표를 바꾸는 행인가 — 순서를 모를 때(null)와 기준 순위일 때 목표가 다르면
+      // 순서가 필요하다(v19a 에서는 중립 본문 언급 행뿐이다). 재현 입력은 같으니 후보도 같다.
+      if (lowerRankFrom !== null) {
+        const low = safeResolve(row.id, {
+          ...args,
+          targetBase: { ...targetBase, listRank: lowerRankFrom },
+        });
+        if (!low) continue;
+        if (low.status !== "resolved" || low.targetScore === null) {
+          anomalies.push({ id: row.id, reason: low.status, matchedSets: low.matchedSets });
+          continue;
+        }
+        if (low.targetScore !== resolution.targetScore && listRankFromMs !== null && row.createdAt.getTime() < listRankFromMs) {
+          // 순서 적용 시각 전 행 — 분류기를 부르지 않고 순서를 모를 때 값(중립 70)으로 둔다(버전만 올라간다).
+          rankFileStats.keptBeforeWindow += 1;
+          slots.push({ kind: "change", change: toChange(row, resolution.targetScore, newEvidence) });
+          continue;
+        }
+        const fileEntry = low.targetScore !== resolution.targetScore ? listRanks?.get(row.id.toLowerCase()) : undefined;
+        if (fileEntry !== undefined) {
+          // 미리 판정해 둔 순서 — 분류기를 부르지 않는다. 형식 오류 표시·공급자 불일치는 실패로 남긴다.
+          if ("invalid" in fileEntry) {
+            rankFileStats.fileRejected += 1;
+            deferred.push({ id: row.id, reason: "list-rank-file-invalid" });
+            continue;
+          }
+          if (fileEntry.provider !== row.provider) {
+            rankFileStats.fileRejected += 1;
+            deferred.push({ id: row.id, reason: "list-rank-file-mismatch" });
+            continue;
+          }
+          const ranked = safeResolve(row.id, { ...args, targetBase: { ...targetBase, listRank: fileEntry.listRank } });
+          if (!ranked) continue;
+          if (ranked.status !== "resolved" || ranked.targetScore === null) {
+            anomalies.push({ id: row.id, reason: ranked.status, matchedSets: ranked.matchedSets });
+            continue;
+          }
+          rankFileStats.fromFile += 1;
+          slots.push({ kind: "change", change: toChange(row, ranked.targetScore, newEvidence) });
+          continue;
+        }
+        if (low.targetScore !== resolution.targetScore) {
+          slots.push({
+            kind: "needs-rank",
+            rank: { row, args, newEvidence, requestIndex: rankRequests.length },
+          });
+          rankRequests.push({
+            answerText: row.answer ?? "",
+            // 수집 경로와 같은 용어 순서(첫 값이 본명) — 수집 때 분류기에 준 브랜드 이름과 같게 한다.
+            brandTerms: ws.collectionTerms.length > 0 ? ws.collectionTerms : ws.brandTerms,
+          });
+          continue;
+        }
+      }
+
+      slots.push({ kind: "change", change: toChange(row, resolution.targetScore, newEvidence) });
     }
+
+    // ── 소개 순서 판정(분류기 재호출) — 필요한 행만, 상한 안에서 ──
+    // 실패·상한 초과 행은 적용하지 않고 소스 버전 그대로 남긴다 → 다음 sweep 에서 다시 대상이 된다.
+    const classifyBudget: number | null =
+      classifyLimit !== undefined ? classifyLimit : dryRun ? 0 : null;
+    let listRankStats: ListRankStats | null = null;
+    if (lowerRankFrom !== null) {
+      const { outcomes, stats } = await resolveListRanks(rankRequests, { budget: classifyBudget });
+      listRankStats = stats;
+      for (let i = 0; i < slots.length; i += 1) {
+        const slot = slots[i];
+        if (slot.kind !== "needs-rank") continue;
+        const { row, args, newEvidence, requestIndex } = slot.rank;
+        const outcome = outcomes[requestIndex];
+        slots[i] = { kind: "none" };
+        if (outcome.status === "failed") {
+          deferred.push({ id: row.id, reason: "list-rank-failed" });
+          continue;
+        }
+        if (outcome.status === "not-visible") {
+          // 분류기에 보낼 본문 상한 안에 브랜드가 없다 — 순서를 판정할 수 없어 바꾸지 않는다.
+          deferred.push({ id: row.id, reason: "list-rank-not-visible" });
+          continue;
+        }
+        if (outcome.status === "over-limit") {
+          deferred.push({ id: row.id, reason: "list-rank-over-limit" });
+          continue;
+        }
+        const ranked = safeResolve(row.id, {
+          ...args,
+          targetBase: { ...args.targetBase, listRank: outcome.listRank },
+        });
+        if (!ranked) continue;
+        if (ranked.status !== "resolved" || ranked.targetScore === null) {
+          anomalies.push({ id: row.id, reason: ranked.status, matchedSets: ranked.matchedSets });
+          continue;
+        }
+        slots[i] = { kind: "change", change: toChange(row, ranked.targetScore, newEvidence) };
+      }
+      if (stats.needed > 0) {
+        console.log(
+          `[visibility-rescore] 소개 순서 판정 job=${jobId} 필요=${stats.needed} 호출=${stats.calls} ` +
+            `재사용=${stats.cacheHits} 실패=${stats.failed} 본문밖=${stats.notVisible} 상한초과=${stats.overLimit}`,
+        );
+      }
+      if (rankFileStats.fromFile + rankFileStats.fileRejected + rankFileStats.keptBeforeWindow > 0) {
+        console.log(
+          `[visibility-rescore] 순서 파일 job=${jobId} 사용=${rankFileStats.fromFile} 거부=${rankFileStats.fileRejected} ` +
+            `적용시각전=${rankFileStats.keptBeforeWindow}`,
+        );
+      }
+    }
+
+    const pending: (Change & { workspaceId: string })[] = [];
+    for (const slot of slots) if (slot.kind === "change") pending.push(slot.change);
 
     // ── 적용 (배치 하나 = 트랜잭션 하나) ──
     let updated = 0;
@@ -1237,6 +1475,18 @@ export async function POST(req: NextRequest) {
       nextCursor: lastVisited
         ? { createdAtUs: lastVisited.createdAtUs, id: lastVisited.id }
         : null,
+      // 소개 순서를 쓰는 잡(v19~)만 싣는다 — 다른 잡의 응답 형식은 그대로다.
+      ...(listRankStats !== null
+        ? {
+            classifyBudget,
+            listRank: { ...listRankStats, ...rankFileStats },
+            deferred,
+            deferredCounts: deferred.reduce<Record<string, number>>((acc, d) => {
+              acc[d.reason] = (acc[d.reason] ?? 0) + 1;
+              return acc;
+            }, {}),
+          }
+        : {}),
       elapsedMs: Date.now() - startedAt,
     });
   } catch (err) {

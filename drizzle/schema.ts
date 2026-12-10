@@ -68,6 +68,9 @@ export type BrandConfig = {
    *   "v18a" — 세트 v18a·버전 18(2026-11-19 A안). 판정은 v17a 와 같고, 일반 질의에서
    *   링크·칩·카드뿐인 언급을 「인용」으로 보고 본문 언급은 고정 단계값으로 매긴다.
    *   "v17a" 로 되돌리면 새 수집이 다시 버전 17·v17a 로 저장된다(되돌림 스위치).
+   *   "v19a" — 세트 v19a·버전 19(2026-12-10). 판정은 v18a 와 같고, 중립 소개가 묶음 안 4번째
+   *   이하면 60(감성 분류기의 소개 순서), 본문 URL·인용·링크만은 20. "v18a" 로 되돌리면 새 수집이
+   *   다시 버전 18·v18a 로 저장된다. 이미 저장된 버전 18 행은 재산출 잡 v19 가 담당한다.
    * 허용 값 목록은 SCORING_SET_SWITCH_VALUES 하나가 정본이다(PATCH 검증·채점 선택자가 함께 쓴다).
    */
   scoringSetSwitch?: ScoringSetSwitchValue;
@@ -79,7 +82,7 @@ export type BrandConfig = {
  * 타입·검증·선택자가 각자 목록을 들고 있어 운영 값 "v17a" 가 선택자에서 조용히 v14a 로 떨어졌다.
  * jsonb 안의 값이라 마이그레이션이 필요 없다.
  */
-export const SCORING_SET_SWITCH_VALUES = ["v14a", "v15a", "v16a", "v17a", "v18a"] as const;
+export const SCORING_SET_SWITCH_VALUES = ["v14a", "v15a", "v16a", "v17a", "v18a", "v19a"] as const;
 export type ScoringSetSwitchValue = (typeof SCORING_SET_SWITCH_VALUES)[number];
 
 /**

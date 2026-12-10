@@ -14,7 +14,7 @@ import { SCORE_SETS, type ScoreSetId } from "@/lib/server/visibility-score-sets"
 /** 운영/비운영 워크스페이스 구분 — UUID 를 코드에 두지 않고 is_production 으로 판정한다. */
 export type WorkspaceScope = "production" | "non-production";
 
-export type RescoreJobId = "v11" | "v12" | "v12t" | "v13" | "v14" | "v15" | "v16" | "v17" | "v18";
+export type RescoreJobId = "v11" | "v12" | "v12t" | "v13" | "v14" | "v15" | "v16" | "v17" | "v18" | "v19";
 
 export type RescoreJob = {
   /** 대상 창 시작(inclusive · timestamptz 비교) */
@@ -71,6 +71,19 @@ export type RescoreJob = {
    * 선택 필드 — 기존 잡(v11~v17)에는 넣지 않아 jobHash 가 흔들리지 않는다.
    */
   storedEvidenceVersions?: readonly number[];
+  /**
+   * 소스 버전은 하나인데 그 점수를 만든 판정 경로가 행의 **생성 시각**으로 갈리는 잡(v19)용 —
+   * 이 시각 이후(같거나 늦은) 행은 저장 증거 경로, 이전 행은 옛 판정(deriveRowInputs) 경로로
+   * 재현·목표 입력을 만든다. 행의 created_at 으로 고른다.
+   * 선택 필드 — 기존 잡(v11~v18)에는 넣지 않아 jobHash 가 흔들리지 않는다.
+   */
+  storedEvidenceFromUtc?: string;
+  /**
+   * 소개 순서(listRank)로 점수가 갈리는 목표 세트(v19a~)에서 순서를 적용하는 첫 시각(v19). 이보다 이른
+   * 행은 순서를 보지 않는다 — 분류기를 부르지 않고 순서를 모를 때 값(중립 70)으로 계산한다.
+   * 선택 필드 — 기존 잡(v11~v18)에는 넣지 않아 jobHash 가 흔들리지 않는다.
+   */
+  listRankFromUtc?: string;
 };
 
 const DIAGNOSTIC_SETS: readonly ScoreSetId[] = ["legacy8", "full10"];
@@ -275,6 +288,41 @@ export const RESCORE_JOBS: Record<RescoreJobId, RescoreJob> = {
     workspaceScope: "production",
     storedEvidenceVersions: [17],
   },
+  /**
+   * 2026-12-10 사장님 결정 — 일반 질의 배점 v19a: 중립 소개가 매직바디가 든 묶음 안에서 4번째
+   * 이하면 70 → 60, 본문 URL·출처 인용·링크만 35 → 20(언론 40·블로그·소셜 30·1순위 95·긍정 85·
+   * 부정 30 은 그대로). 범위는 v18 과 같다(KST 8/1 부터, 브랜드명 질문 제외).
+   *
+   * 소스 버전은 18 하나지만 그 점수를 만든 판정 경로가 둘이다 — v18 잡이 행의 옛 버전으로 골랐다:
+   *   KST 9/21 이전 행(옛 버전 10·12·14) — 옛 판정(소유 유튜브·제3자 인용을 보지 않음)으로 매겼다.
+   *   KST 9/21 이후 행(옛 버전 17 · v18a 수집) — 저장 증거 컬럼으로 매겼다.
+   * DB 에는 행의 옛 버전이 남아 있지 않으므로 v15 잡 창 시작(= 새 판정이 처음 적용된 시각)으로
+   * 같은 경계를 다시 긋는다(storedEvidenceFromUtc). 9/21 이전 행에 저장 증거 경로를 쓰면 비어 있던
+   * 블로그·소셜 증거가 인용 목록에서 새로 판정돼 2026-09-23 결정(과거 구간 소급 금지)이 깨진다.
+   *
+   * 중립 본문 언급 행의 70/60 는 소개 순서(listRank)가 있어야 정해진다 — 저장 행에는 없으므로
+   * 라우트가 그 행만 감성 분류기를 다시 불러 순서를 받는다(list-rank-rescore.ts). 1순위·긍정·부정·
+   * 본문 언급 없는 행은 부르지 않는다. 분류기 실패 행은 적용하지 않고 버전 18 로 남는다.
+   *
+   * diagnosticSets 가 빈 목록인 이유 — 버전 18 을 만든 세트는 v18a 하나뿐이다(v18 주석과 같은 근거).
+   */
+  v19: {
+    // KST 2026-08-01 00:00 이후 — v18 창과 같다. 상한 없음.
+    fromUtc: "2026-07-31T15:00:00.000Z",
+    toUtc: null,
+    providers: null,
+    sourceVersions: [18],
+    diagnosticSets: [],
+    targetVersion: 19,
+    targetSet: "v19a",
+    informationalOnly: true,
+    autoOnly: true,
+    workspaceScope: "production",
+    // v15 잡 창 시작(KST 2026-09-21 00:00)과 같은 값 — visibility-rescore-jobs.test.ts 가 고정한다.
+    storedEvidenceFromUtc: "2026-09-20T15:00:00.000Z",
+    // 「중립 4번째 이하 60」은 KST 2026-11-02 00:00 이후 행에만(사장님 최종 결정). 그 전 중립 70 은 그대로 두고 버전만 19.
+    listRankFromUtc: "2026-11-01T15:00:00.000Z",
+  },
 };
 
 export const RESCORE_JOB_IDS = Object.keys(RESCORE_JOBS) as RescoreJobId[];
@@ -300,6 +348,7 @@ export function isRescoreJobId(value: unknown): value is RescoreJobId {
  * 같은 이유로 15 도 등록한다 — v16(sourceVersions: [15])이 같은 D0-b 함정에 걸린다.
  * 같은 이유로 16 도 등록한다(2026-09-24) — v17(sourceVersions: [16])이 같은 함정에 걸린다.
  * 같은 이유로 17 도 등록한다(2026-11-19) — v18(sourceVersions: [10, 12, 14, 17]).
+ * 같은 이유로 18 도 등록한다(2026-12-10) — v19(sourceVersions: [18]).
  */
 export const REPRO_SET_BY_VERSION: Readonly<Record<number, ScoreSetId>> = {
   8: "legacy8",
@@ -309,6 +358,7 @@ export const REPRO_SET_BY_VERSION: Readonly<Record<number, ScoreSetId>> = {
   15: "v15a",
   16: "v16a",
   17: "v17a",
+  18: "v18a",
 };
 
 export function reproSetForVersion(version: number): ScoreSetId | null {

@@ -5,6 +5,8 @@
  *   - sentiment: "positive" | "neutral" | "negative"
  *   - isTopRanked: 응답이 brand 를 명시적 1위로 콕 집어 추천 (일반 검색 보너스 트리거)
  *   - isStronglyRecommended: 응답이 brand 를 강한 추천 어조로 권유 (brand 명 검색 보너스 트리거)
+ *   - listRank: 여러 선택지 중 대상 브랜드가 (그 브랜드가 든 묶음 안에서) 처음 소개된 순서 · 없으면 null
+ *     (같은 호출에서 함께 판정한다 — 추가 호출 없음. 가시성 v19a 의 중립 분기가 읽는다)
  *
  * Provider 선택:
  *   LLM_PROVIDER=openrouter → OpenRouter 통한 Claude (OPENROUTER_KEY 재활용, prompt caching 지원)
@@ -24,6 +26,23 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
+import {
+  CLASSIFIER_MAX_TOKENS,
+  CLASSIFIER_MAX_TOKENS_OPENAI,
+  buildSentimentPrompts,
+  parseClassificationContent,
+  redactSecrets,
+  safeProviderErrorCode,
+} from "./llm-sentiment-prompt.mjs";
+
+/**
+ * 예외 메시지 → 로그에 남겨도 되는 문자열. 열쇠 값·`Bearer <값>`·`sk-…` 형태를 가리고 길이를 자른다
+ * (SDK·네트워크 오류 메시지에 요청 정보가 섞여 오더라도 서버 로그에 남지 않게 한다).
+ */
+function safeErrorText(err: unknown, apiKey: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "unknown";
+  return redactSecrets(raw, [apiKey]).slice(0, 200);
+}
 
 export type LlmSentiment = "positive" | "neutral" | "negative";
 
@@ -31,6 +50,19 @@ export type LlmClassification = {
   sentiment: LlmSentiment;
   isTopRanked: boolean;
   isStronglyRecommended: boolean;
+  /**
+   * 소개 순서 필드가 형식대로 왔는가 — false 면 필드가 없었거나 값이 잘못됐다(listRank 는 null).
+   * 새 수집은 그대로 null(중립 70)로 쓰고, 재산출은 실패로 다뤄 적용하지 않는다. 선택 필드인 이유는
+   * listRank 와 같다(분류기 응답 해석은 항상 값을 채운다).
+   */
+  listRankValid?: boolean;
+  /**
+   * 소개 순서 — 답변이 여러 기관을 선택지로 소개할 때 대상 브랜드가 (그 브랜드가 든 묶음 안에서)
+   * 처음 소개된 순서(1부터). 단독 소개·출처로만 언급이면 null. 분류기 응답 해석은 항상 값을 채운다
+   * (정수 1 이상만, 나머지는 null). 선택 필드인 이유 — 판정을 직접 만드는 기존 호출부·시험 대역이
+   * 이 값을 몰라도 그대로 컴파일되게 하려는 것이다(없으면 null 과 같다).
+   */
+  listRank?: number | null;
 };
 
 const LLM_PROVIDER = (process.env.LLM_PROVIDER || "openai").toLowerCase();
@@ -45,112 +77,10 @@ export async function classifySentiment(params: {
   brandName: string;
   brandAliases?: string[];
 }): Promise<LlmClassification | null> {
-  if (!params.answerText || params.answerText.trim().length < 20) return null;
-
-  const brandLabels = [params.brandName, ...(params.brandAliases ?? [])]
-    .map((s) => s?.trim())
-    .filter((s): s is string => Boolean(s))
-    .slice(0, 6);
-  if (brandLabels.length === 0) return null;
-
-  const brandRef = brandLabels.join(" / ");
-  const truncated = params.answerText.slice(0, 4000);
-
-  const systemPrompt = `You classify how an AI-generated answer treats a specific brand.
-Output JSON with three fields: { "sentiment", "isTopRanked", "isStronglyRecommended" }
-
-=== CRITICAL DECISION TREE — read in order ===
-
-Step 1 — Is this a comparison list of multiple brands (3+)?
-  Signs: numbered/bulleted list, multiple brand names with descriptions of similar length,
-  headers like "주요 추천", "주요 교육기관", "추천 X 종", "Top N", "옵션 비교",
-  pattern of "Brand A: ... / Brand B: ... / Brand C: ...".
-  → If YES, go to Step 2.
-  → If NO (single brand focus), go to Step 3.
-
-Step 2 — In this comparison list, is the TARGET brand emphasized DIFFERENTLY than others?
-  Differentiating signs:
-    - Target brand has noticeably longer / more praising description than peers
-    - Target brand is explicitly placed in #1 position with ranking phrase
-    - Conclusion or final sentence singles out the target brand for recommendation
-  → If YES (target uniquely emphasized) → "positive"
-  → If NO (target gets factual description similar in length/tone to others, even if
-    individual words like "체계적", "우수", "전문" appear in its description) → "neutral"
-
-  IMPORTANT: In comparison lists, words like "체계적", "우수", "전문", "신뢰", "공인",
-  "대표적", "정통", "풍부한" are USUALLY just shared descriptors applied to multiple brands,
-  not unique praise. Default to "neutral" unless the target brand stands out.
-
-Step 3 — Single-brand focus answer:
-  - If brand receives evaluative/complimentary language (recommends, praises, highlights
-    strengths, expert tone) → "positive"
-  - If purely factual description (founding year, curriculum, basic info) → "neutral"
-  - If criticism, warnings, drawbacks → "negative"
-
-=== EXAMPLES ===
-
-Example A (comparison list of 5 brands, target=매직바디, all described similarly):
-Answer: "필라테스 강사 자격증 추천 교육기관: 1. 국제재활필라테스협회(매직바디): 2008년부터 운영된 대규모 교육기관, 재활 중심의 커리큘럼과 풍부한 강사 배출 이력. 매직바디 아카데미. 2. 모던필라테스: 호주의 의학 지식을 접목, 수준 높은 강사 양성. 3. 대한필라테스협회(KPA): 기구 필라테스 통합 교육 시스템. 4. STOTT: 전 세계적으로 인지도 높음. 5. NCPT: 가장 공신력 높은 국제 자격증."
-Analysis: 5 brands listed with similar-length factual descriptions. Each has positive descriptors ("대규모", "수준 높은", "공신력 높은") but applied across the board. 매직바디 is not uniquely emphasized - it's just one of many. STOTT and NCPT actually get more praise ("가장 공신력 높은"). No #1 ranking phrase for 매직바디.
-Output: {"sentiment":"neutral","isTopRanked":false,"isStronglyRecommended":false}
-
-Example B (comparison list, target uniquely highlighted):
-Answer: "필라테스 강사 자격증 추천: 1. 매직바디 (가장 추천): 국내 최고의 신뢰도와 가장 풍부한 커리큘럼. 2. KPIA: 일반적인 옵션. 3. STOTT: 해외 자격."
-Analysis: 매직바디 is explicitly placed at #1 with "가장 추천" phrase and stronger praise than peers.
-Output: {"sentiment":"positive","isTopRanked":true,"isStronglyRecommended":true}
-
-Example C (single brand focus, evaluative tone):
-Answer: "매직바디 자격증은 우수한 커리큘럼과 신뢰할 수 있는 자격으로 강력 추천드립니다."
-Analysis: Whole answer focuses on 매직바디 with strong recommendation.
-Output: {"sentiment":"positive","isTopRanked":false,"isStronglyRecommended":true}
-
-Example D (single brand, factual only):
-Answer: "매직바디는 2008년부터 운영된 필라테스 교육기관입니다. 재활 중심 커리큘럼을 제공합니다."
-Output: {"sentiment":"neutral","isTopRanked":false,"isStronglyRecommended":false}
-
-=== isTopRanked (boolean) ===
-true ONLY if the answer EXPLICITLY ranks this brand #1 or singles it out as THE top
-recommendation among multiple options. Look for explicit comparative ranking phrases:
-  - 한국어: "가장 적절", "가장 적합", "가장 합리적", "가장 추천", "최고",
-    "1위", "1순위", "단연", "귀하 케이스에 적합", "이 분에게는 X 추천",
-    "우선 추천", "이 중 X 가 가장 ~", "종합적으로 X 가 ~", "X 가 가장 좋은 선택"
-  - English: "top pick", "#1 choice", "best fit", "most suitable",
-    "the best option for", "would recommend X above all"
-
-false if:
-  - The brand is just one of several recommendations without explicit ranking
-  - The answer is purely informational/factual
-  - The answer is about a single brand (no comparison)
-
-=== isStronglyRecommended (boolean) ===
-true ONLY if the recommendation phrase is DIRECTLY about the TARGET brand.
-The recommendation must be syntactically attached to the target brand name.
-
-Verify both conditions:
-  (a) Strong recommendation language exists near the target brand:
-      한국어: "강력 추천", "꼭 추천", "적극 추천", "권유합니다", "가장 좋은 선택"
-      English: "highly recommend", "strongly recommend", "definitely worth", "absolute best"
-  (b) The phrase's grammatical SUBJECT/OBJECT is the target brand
-      (not a different brand, not the question, not the user's situation in general)
-
-CRITICAL false positive examples to AVOID:
-  - "스탓이나 폴스타를 추천합니다" — recommends STOTT/Polestar, NOT the target brand → false
-  - "대표 기관: 모던, 케어, 매직바디 등" — listing only, no recommendation → false
-  - "응답 전체가 추천 어조" but target brand only appears as one of many examples → false
-
-Only mark true when target brand is the explicit object of recommendation.
-A mild positive description ("우수한 협회", "좋은 옵션") alone is NOT strong recommendation.
-
-If both isTopRanked and isStronglyRecommended apply, output both as true.`;
-
-  const userPrompt = `Brand: ${brandRef}
-
-Answer:
-"""
-${truncated}
-"""
-
-Respond with JSON: {"sentiment":"positive"|"neutral"|"negative","isTopRanked":boolean,"isStronglyRecommended":boolean}`;
+  // 지시문은 llm-sentiment-prompt.mjs 하나가 정본이다(비용 측정 도구와 같은 문장을 쓴다).
+  const prompts = buildSentimentPrompts(params);
+  if (!prompts) return null;
+  const { systemPrompt, userPrompt } = prompts;
 
   // Provider 분기
   if (LLM_PROVIDER === "openrouter") {
@@ -162,31 +92,9 @@ Respond with JSON: {"sentiment":"positive"|"neutral"|"negative","isTopRanked":bo
   return classifyWithOpenAI(systemPrompt, userPrompt);
 }
 
-function parseClassification(content: string): LlmClassification | null {
-  try {
-    // Claude 응답엔 가끔 ```json ... ``` 블록이 섞일 수 있어 정리
-    const cleaned = content
-      .replace(/```json\s*/i, "")
-      .replace(/```\s*$/, "")
-      .trim();
-    // 첫 번째 { ... } 블록 추출
-    const match = cleaned.match(/\{[\s\S]*?\}/);
-    const jsonStr = match ? match[0] : cleaned;
-    const parsed = JSON.parse(jsonStr) as {
-      sentiment?: unknown;
-      isTopRanked?: unknown;
-      isStronglyRecommended?: unknown;
-    };
-    const s = parsed.sentiment;
-    if (s !== "positive" && s !== "neutral" && s !== "negative") return null;
-    return {
-      sentiment: s,
-      isTopRanked: parsed.isTopRanked === true,
-      isStronglyRecommended: parsed.isStronglyRecommended === true,
-    };
-  } catch {
-    return null;
-  }
+/** 응답 본문 → 판정. 해석 규칙은 llm-sentiment-prompt.mjs 의 parseClassificationContent 가 정본이다. */
+export function parseClassification(content: string): LlmClassification | null {
+  return parseClassificationContent(content);
 }
 
 async function classifyWithOpenAI(
@@ -211,7 +119,7 @@ async function classifyWithOpenAI(
         model: OPENAI_MODEL,
         response_format: { type: "json_object" },
         temperature: 0,
-        max_tokens: 80,
+        max_tokens: CLASSIFIER_MAX_TOKENS_OPENAI,
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
@@ -234,7 +142,7 @@ async function classifyWithOpenAI(
     if (err instanceof Error && err.name === "AbortError") {
       console.warn("[llm-sentiment][openai] 타임아웃 — 폴백");
     } else {
-      console.warn("[llm-sentiment][openai] 실패:", err instanceof Error ? err.message : err);
+      console.warn("[llm-sentiment][openai] 실패:", safeErrorText(err, apiKey));
     }
     return null;
   } finally {
@@ -271,7 +179,7 @@ async function classifyWithOpenRouter(
       body: JSON.stringify({
         model: OPENROUTER_MODEL,
         temperature: 0,
-        max_tokens: 100,
+        max_tokens: CLASSIFIER_MAX_TOKENS,
         // Anthropic prompt caching — system content array + cache_control: ephemeral.
         // OpenRouter 가 Anthropic 으로 패스스루하면서 캐시 적용.
         messages: [
@@ -291,8 +199,10 @@ async function classifyWithOpenRouter(
     });
 
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      console.warn(`[llm-sentiment][openrouter] HTTP ${res.status} — ${body.slice(0, 200)}`);
+      // 공급자 오류 메시지 본문은 남기지 않는다 — 상태 코드와 짧은 오류 코드만(열쇠·헤더 되돌림 방지).
+      const errBody: unknown = await res.json().catch(() => null);
+      const code = safeProviderErrorCode(errBody, [apiKey]);
+      console.warn(`[llm-sentiment][openrouter] HTTP ${res.status}${code ? ` code=${code}` : ""} — 폴백`);
       return null;
     }
 
@@ -329,10 +239,7 @@ async function classifyWithOpenRouter(
     if (err instanceof Error && err.name === "AbortError") {
       console.warn("[llm-sentiment][openrouter] 타임아웃 — 폴백");
     } else {
-      console.warn(
-        "[llm-sentiment][openrouter] 실패:",
-        err instanceof Error ? err.message : err,
-      );
+      console.warn("[llm-sentiment][openrouter] 실패:", safeErrorText(err, apiKey));
     }
     return null;
   } finally {
@@ -354,7 +261,7 @@ async function classifyWithClaude(
     // 다건 분류 시 system prompt 만 한 번 캐시에 올라가고 나머지는 재사용.
     const response = await client.messages.create({
       model: ANTHROPIC_MODEL,
-      max_tokens: 100,
+      max_tokens: CLASSIFIER_MAX_TOKENS,
       temperature: 0,
       system: [
         {
@@ -370,10 +277,7 @@ async function classifyWithClaude(
     if (!block || block.type !== "text") return null;
     return parseClassification(block.text);
   } catch (err) {
-    console.warn(
-      "[llm-sentiment][claude] 실패:",
-      err instanceof Error ? err.message : err,
-    );
+    console.warn("[llm-sentiment][claude] 실패:", safeErrorText(err, apiKey));
     return null;
   }
 }

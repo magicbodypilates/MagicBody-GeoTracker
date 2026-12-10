@@ -24,7 +24,8 @@ export type ScoreSetId =
   | "v15a"
   | "v16a"
   | "v17a"
-  | "v18a";
+  | "v18a"
+  | "v19a";
 
 export type Sentiment = "positive" | "neutral" | "negative" | "not-mentioned";
 
@@ -97,6 +98,15 @@ export type ScoreSet = {
     neutral: number;
     negative: number;
     linkOnlyFloor: number;
+    /**
+     * 중립 소개의 하위 순위 점수(v19a 부터). 매직바디가 들어간 묶음 안에서 lowerRankFrom 번째
+     * 이후로 소개됐으면(VisibilityInputs.listRank) neutral 대신 이 값을 쓴다. 순위를 모르면
+     * (null·생략) neutral 그대로다. 1순위·긍정·부정은 순위와 무관하다.
+     * 두 필드 모두 선택 필드 — v18a 의 mentionTiers 에 넣지 않아야 v18 잡의 jobHash 가 흔들리지 않는다.
+     */
+    neutralLowerRank?: number;
+    /** neutralLowerRank 가 적용되는 첫 순위(이 값 이상). neutralLowerRank 와 함께만 쓴다. */
+    lowerRankFrom?: number;
   };
 };
 
@@ -130,6 +140,11 @@ export type ScoreSet = {
  *             추천은 사장님이 "그대로 두라"고 명시했다. v16a·버전 16 으로 이미 저장된 구간은
  *             그대로 두고, 재산출 잡 v17(소스 버전 16 → 목표 17)이 이 값으로 다시
  *             계산한다 — v16a 는 건드리지 않는다.
+ *   v18a    — 2026-11-19 A안. 일반 질의 단계 배점(mentionTiers) — 1순위 95·긍정 85·중립 70·부정 30,
+ *             언급 0 은 본문 URL·인용 35·언론 40·블로그·소셜 30(최댓값), 링크만 최소 35.
+ *   v19a    — 2026-12-10 사장님 결정. v18a 복제 + 두 곳만 바꿈: 중립 소개가 매직바디가 든 묶음
+ *             안에서 4번째 이하면 60(listRank — 감성 분류기 판정), 본문 URL·인용·링크만 35 → 20.
+ *             v18a·버전 18 로 저장된 구간은 재산출 잡 v19(소스 18 → 목표 19)가 다시 계산한다.
  *
  * 분기별 합계는 v16a·v17a 를 제외한 모든 세트에서 100 미만이라 cap 이 정보를 잘라 역산
  * 불변식을 깨지 않는다(아래 "어느 세트도 cap 에 걸리지 않는다" 테스트가 이 둘을 제외한
@@ -346,6 +361,39 @@ export const SCORE_SETS: Record<ScoreSetId, ScoreSet> = {
       linkOnlyFloor: 35,
     },
   },
+  v19a: {
+    // 2026-12-10 사장님 결정 — v18a 를 복제하고 일반 질의 두 곳만 바꾼다. 브랜드 질의 분기 값은 v17a 그대로.
+    brandPositive: 34,
+    brandStrong: 48,
+    brandBodyUrl: 15,
+    brandCitation: 8,
+    brandPress: 45,
+    brandSocial: 35,
+    // 언급 0(링크만 포함) — 본문 URL·출처 인용·링크만 35 → 20. 언론 40·블로그·소셜 30 은 그대로.
+    genNoMentionBodyUrl: 20,
+    genNoMentionCitation: 20,
+    genNoMentionPress: 40,
+    genNoMentionSocial: 30,
+    // 아래 가산 필드는 mentionTiers 가 있으면 읽지 않는다(필수 필드라 0 으로 둔다).
+    genBase: 0,
+    genFirstPos: 0,
+    genMidPos: 0,
+    genMentions3: 0,
+    genMentions2: 0,
+    genPositive: 0,
+    genNeutral: 0,
+    genTopRanked: 0,
+    mentionTiers: {
+      topRanked: 95,
+      positive: 85,
+      neutral: 70,
+      negative: 30,
+      linkOnlyFloor: 20,
+      // 중립 소개 — 매직바디가 들어간 묶음 안에서 4번째 이하로 소개되면 60.
+      neutralLowerRank: 60,
+      lowerRankFrom: 4,
+    },
+  },
 };
 
 export const SCORE_SET_IDS = Object.keys(SCORE_SETS) as ScoreSetId[];
@@ -390,6 +438,13 @@ export type VisibilityInputs = {
    * 생략하면 mentions 와 같다고 본다(= 링크만 판정 없음).
    */
   proseMentions?: number;
+  /**
+   * 소개 순서 — 답변이 여러 기관을 선택지로 소개할 때 대상 브랜드가 (그 브랜드가 든 묶음 안에서)
+   * 처음 소개된 순서(1부터). 감성 분류기가 같은 호출에서 판정한다(llm-sentiment.ts).
+   * 단독 소개·출처로만 언급·판정 실패는 null. mentionTiers.neutralLowerRank 가 있는 세트의
+   * 일반 질의 중립 분기만 읽는다. 생략하면 null 과 같다.
+   */
+  listRank?: number | null;
 };
 
 /**
@@ -410,6 +465,7 @@ export function calcVisibilityWithSet(inputs: VisibilityInputs, set: ScoreSet): 
     hasPressCitation,
     hasSocialCitation = false,
     proseMentions,
+    listRank = null,
   } = inputs;
 
   // 브랜드 명 검색 — 평가 어조 + URL 노출만 점수. 언급/위치/반복은 의미 없음.
@@ -446,6 +502,15 @@ export function calcVisibilityWithSet(inputs: VisibilityInputs, set: ScoreSet): 
     if (sentiment === "positive") return tiers.positive;
     if (sentiment === "negative") return tiers.negative;
     // neutral — 본문 언급이 있는데 감성이 "not-mentioned" 로 남은 드문 경우도 중립으로 본다.
+    // 하위 순위 점수가 있는 세트(v19a~)만 소개 순서를 본다. 순서를 모르면 neutral 그대로.
+    if (
+      tiers.neutralLowerRank !== undefined &&
+      tiers.lowerRankFrom !== undefined &&
+      listRank !== null &&
+      listRank >= tiers.lowerRankFrom
+    ) {
+      return tiers.neutralLowerRank;
+    }
     return tiers.neutral;
   }
 
@@ -549,6 +614,7 @@ export function deriveProseMentionInputs(
  * 기존 호출부가 고정 인자 개수로 이미 굳어 있어, 중간에 끼워 넣으면 위치 인자가 전부
  * 밀려 동작 변화가 생긴다. 끝에 추가 + 기본값 false 로 두면 기존 호출부는 인자를 몰라도
  * 그대로 컴파일·동작한다(hasSocialCitation 은 2026-09-23 v16a 도입과 함께 추가).
+ * `listRank`(소개 순서)도 같은 이유로 맨 끝 선택 인자(기본 null)다 — v19a 의 중립 분기만 읽는다.
  */
 export function calcVisibilityFromText(
   text: string,
@@ -562,6 +628,7 @@ export function calcVisibilityFromText(
   set: ScoreSet,
   hasPressCitation: boolean = false,
   hasSocialCitation: boolean = false,
+  listRank: number | null = null,
 ): number {
   if (!text) return 0;
   const { mentions, firstPos } = deriveMentionInputs(text, brandTerms);
@@ -582,6 +649,7 @@ export function calcVisibilityFromText(
       hasPressCitation,
       hasSocialCitation,
       ...(proseMentions !== undefined ? { proseMentions } : {}),
+      ...(listRank !== null ? { listRank } : {}),
     },
     set,
   );

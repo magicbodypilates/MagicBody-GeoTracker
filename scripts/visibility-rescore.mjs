@@ -2,7 +2,7 @@
  * 기간별 점수 룰 세트 재산출 — 운영 실행 스크립트.
  *
  * 사용 (앱 컨테이너 안에서):
- *   node scripts/visibility-rescore.mjs <mode> --job <v11|v12|v12t|v13|v14|v15|v16|v17|v18> [옵션]
+ *   node scripts/visibility-rescore.mjs <mode> --job <v11|v12|v12t|v13|v14|v15|v16|v17|v18|v19> [옵션]
  *
  * 모드
  *   report          검증 창별 평균(변경 없음)
@@ -29,6 +29,7 @@
 
 import { randomUUID } from "crypto";
 import { readFileSync } from "fs";
+import { parseListRankFile } from "./list-rank-file.mjs";
 
 /**
  * 내부 호출 전용 — 외부 URL fallback 을 두지 않는다.
@@ -39,7 +40,9 @@ import { readFileSync } from "fs";
 const APP_PORT = process.env.PORT ?? "3000";
 const TARGET_ORIGIN = `http://127.0.0.1:${APP_PORT}`;
 const ENDPOINT = `${TARGET_ORIGIN}/geo-tracker/api/internal/visibility-rescore`;
-const REQUEST_TIMEOUT_MS = 120_000;
+// v19 처럼 배치 안에서 감성 분류기를 다시 부르는 잡은 배치 하나가 오래 걸린다(호출당 최대 8초 ·
+// 동시 4개). 다른 잡은 지금처럼 수 초 안에 끝나므로 상한을 늘려도 동작은 같다.
+const REQUEST_TIMEOUT_MS = 300_000;
 const DEFAULT_BATCH_SIZE = 100;
 
 /** 점수 컬럼이 가질 수 있는 값의 범위 — manifest 검증에 쓴다. */
@@ -49,10 +52,12 @@ const SCORE_MAX = 100;
 const MODES = ["report", "preflight", "sweep", "rollback", "reconcile", "verify-manifest"];
 // 서버 잡 목록(lib/server/visibility-rescore-jobs.ts 의 RESCORE_JOB_IDS)과 같아야 한다 —
 // visibility-rescore-jobs.test.ts 가 두 목록이 어긋나면 실패시킨다.
-const JOB_IDS = ["v11", "v12", "v12t", "v13", "v14", "v15", "v16", "v17", "v18"];
+const JOB_IDS = ["v11", "v12", "v12t", "v13", "v14", "v15", "v16", "v17", "v18", "v19"];
 /** rollback·reconcile 이 읽는 manifest 는 마운트된 고정 디렉터리 안의 파일만 허용한다. */
 const MANIFEST_DIR = "/app/data/audit";
 const MANIFEST_BASENAME_RE = /^rescore_[A-Za-z0-9_.-]+\.jsonl$/;
+/** sweep 이 읽는 미리 판정한 소개 순서 파일 — manifest 와 같은 고정 디렉터리 안, 이 이름 규칙만 허용한다. */
+const RANKS_BASENAME_RE = /^listrank_[A-Za-z0-9_.-]+\.jsonl$/;
 
 const out = (line) => process.stdout.write(`${line}\n`);
 const log = (...args) => process.stderr.write(`${args.join(" ")}\n`);
@@ -61,7 +66,7 @@ function usage() {
   log(`사용법:
   node scripts/visibility-rescore.mjs report    --job <${JOB_IDS.join("|")}>
   node scripts/visibility-rescore.mjs preflight --job <${JOB_IDS.join("|")}>
-  node scripts/visibility-rescore.mjs sweep     --job <id> [--apply] [--batch-size N] [--cursor-created <UTC 마이크로초 6자리> --cursor-id UUID]
+  node scripts/visibility-rescore.mjs sweep     --job <id> [--apply] [--batch-size N] [--limit N] [--ranks-file <파일명>] [--cursor-created <UTC 마이크로초 6자리> --cursor-id UUID]
   node scripts/visibility-rescore.mjs rollback  --job <id> --manifest <파일명 또는 ${MANIFEST_DIR}/파일명>
   node scripts/visibility-rescore.mjs reconcile --job <id> --manifest <파일명 또는 ${MANIFEST_DIR}/파일명>
   node scripts/visibility-rescore.mjs verify-manifest --job <id> --manifest <경로> --expected <경로> [--show-sample]
@@ -71,6 +76,11 @@ function usage() {
   --dry-run        계산만 한다는 것을 명시 (--apply 와 함께 줄 수 없다)
   --batch-size N   1~200 (기본 ${DEFAULT_BATCH_SIZE})
   --max-batches N  안전 상한 (기본 1000)
+  --limit N        소개 순서를 다시 판정하는 잡(v19)에서 이번 실행의 분류기 호출 상한(비용이 든다).
+                   계산만(dry-run) 실행은 이 값을 줄 때만 분류기를 부른다(기본 0회 — 표본을 볼 때 준다).
+                   저장(--apply) 실행은 생략하면 상한 없음. 상한을 넘은 행은 바꾸지 않고 다음 sweep 으로 남는다.
+  --ranks-file F   미리 판정해 둔 소개 순서 파일(JSONL · ${MANIFEST_DIR}/listrank_*.jsonl). 여기 있는 행은 분류기를
+                   부르지 않고 이 값을 쓴다. 형식이 틀린 줄·공급자가 맞지 않는 행은 바꾸지 않고 남긴다.
   --expected P     verify-manifest 의 기대 manifest 경로
   --show-sample    verify-manifest 에서 차이 표본을 함께 출력 (기본 꺼짐 — 값 노출 방지)
   --help           이 도움말
@@ -84,7 +94,7 @@ function usage() {
  * ============================================================ */
 
 function parseArgs(argv) {
-  const args = { mode: null, job: null, apply: false, dryRun: false, batchSize: DEFAULT_BATCH_SIZE, maxBatches: 1000, manifest: null, expected: null, showSample: false, cursor: null, help: false };
+  const args = { mode: null, job: null, apply: false, dryRun: false, batchSize: DEFAULT_BATCH_SIZE, maxBatches: 1000, classifyLimit: null, ranksFile: null, manifest: null, expected: null, showSample: false, cursor: null, help: false };
   const rest = [...argv];
   let cursorCreated = null;
   let cursorId = null;
@@ -109,6 +119,13 @@ function parseArgs(argv) {
       args.batchSize = Number(rest.shift());
     } else if (token === "--max-batches") {
       args.maxBatches = Number(rest.shift());
+    } else if (token === "--ranks-file") {
+      const value = rest.shift();
+      // 이름이 빠진 채로 넘어가면 판정 파일 없이 분류기를 다시 부르게 된다(유료) — 즉시 멈춘다.
+      if (!value || value.startsWith("-")) throw new Error("--ranks-file 뒤에 판정 파일 이름이 필요하다");
+      args.ranksFile = value;
+    } else if (token === "--limit") {
+      args.classifyLimit = Number(rest.shift());
     } else if (token === "--cursor-created") {
       cursorCreated = rest.shift() ?? null;
     } else if (token === "--cursor-id") {
@@ -141,6 +158,13 @@ function validate(args) {
   if (!Number.isInteger(args.maxBatches) || args.maxBatches < 1) {
     throw new Error("--max-batches 는 1 이상 정수여야 한다");
   }
+  if (args.classifyLimit !== null) {
+    if (!Number.isInteger(args.classifyLimit) || args.classifyLimit < 0 || args.classifyLimit > 1_000_000) {
+      throw new Error("--limit 은 0~1000000 정수여야 한다");
+    }
+    if (args.mode !== "sweep") throw new Error("--limit 은 sweep 에서만 쓴다");
+  }
+  if (args.ranksFile !== null && args.mode !== "sweep") throw new Error("--ranks-file 은 sweep 에서만 쓴다");
   if (args.mode === "rollback" || args.mode === "reconcile") {
     if (!args.manifest) throw new Error(`${args.mode} 에는 --manifest 가 필요하다`);
   }
@@ -151,6 +175,15 @@ function validate(args) {
   // 서로 반대를 가리킬 수 있는 조합은 받지 않는다(라우트도 같은 규칙으로 400 을 낸다).
   if (args.apply && args.dryRun) throw new Error("--apply 와 --dry-run 은 함께 줄 수 없다");
   if (args.apply && args.mode !== "sweep") throw new Error("--apply 는 sweep 에서만 쓴다");
+}
+
+/** 순서 파일 경로 — manifest 와 같이 basename 만 받아 고정 디렉터리에 붙인다. */
+function resolveRanksPath(input) {
+  const base = input.split(/[\\/]/).pop() ?? "";
+  if (!RANKS_BASENAME_RE.test(base)) {
+    throw new Error(`순서 파일명 규칙 위반(listrank_*.jsonl): ${base}`);
+  }
+  return `${MANIFEST_DIR}/${base}`;
 }
 
 /** 경로 조작을 막기 위해 basename 만 받아 고정 디렉터리에 붙인다. */
@@ -260,7 +293,23 @@ async function runSweep(args) {
   let cursor = args.cursor;
   let batches = 0;
   let completed = false;
-  const totals = { processed: 0, updated: 0, conflicted: 0, changes: 0, anomalies: {} };
+  const totals = { processed: 0, updated: 0, conflicted: 0, changes: 0, anomalies: {}, deferred: {} };
+  // 소개 순서 판정 집계(v19 등 분류기를 다시 부르는 잡만 값이 생긴다).
+  let listRank = null;
+  // 남은 분류기 호출 수 — null 이면 라우트 기본값(계산만 0회 · 저장은 상한 없음)에 맡긴다.
+  let classifyRemaining = args.classifyLimit;
+  // 미리 판정한 소개 순서 — 값은 로그에 내지 않고 건수만 남긴다. 형식이 깨진 파일은 실행 전에 멈춘다.
+  let listRanks = null;
+  if (args.ranksFile !== null) {
+    try {
+      const parsedRanks = parseListRankFile(readFileSync(resolveRanksPath(args.ranksFile), "utf8"));
+      listRanks = parsedRanks.entries;
+      log(`[sweep] 순서 파일 정상 ${parsedRanks.counts.valid}건 · 형식 오류 ${parsedRanks.counts.invalid}건`);
+    } catch (err) {
+      log(`[sweep] 순서 파일 거부: ${err instanceof Error ? err.message : "unknown"}`);
+      return 1;
+    }
+  }
   let last = null;
   const startedAt = Date.now();
 
@@ -278,6 +327,7 @@ async function runSweep(args) {
     conflicted: totals.conflicted,
     manifestLines: totals.changes,
     anomalies: totals.anomalies,
+    ...(listRank !== null ? { listRank, deferred: totals.deferred } : {}),
     residualTotal: last?.residualTotal ?? null,
     elapsedMs: Date.now() - startedAt,
     ...extra,
@@ -297,6 +347,8 @@ async function runSweep(args) {
         cursor,
         operationId,
         codeSha,
+        ...(classifyRemaining !== null ? { classifyLimit: classifyRemaining } : {}),
+        ...(listRanks !== null ? { listRanks } : {}),
       });
     } catch (err) {
       // 자동 재시도 없음 — 마지막 성공 커서를 남기고 중단한다(같은 커서로 사람이 재개).
@@ -322,6 +374,13 @@ async function runSweep(args) {
     for (const [reason, count] of Object.entries(body.anomalyCounts ?? {})) {
       totals.anomalies[reason] = (totals.anomalies[reason] ?? 0) + count;
     }
+    for (const [reason, count] of Object.entries(body.deferredCounts ?? {})) {
+      totals.deferred[reason] = (totals.deferred[reason] ?? 0) + count;
+    }
+    if (body.listRank) {
+      listRank = mergeListRankStats(listRank, body.listRank);
+      if (classifyRemaining !== null) classifyRemaining = Math.max(0, classifyRemaining - (body.listRank.calls ?? 0));
+    }
 
     for (const change of body.changes) {
       out(
@@ -345,6 +404,10 @@ async function runSweep(args) {
         })}`,
       );
     }
+    // 미룬 행(분류기 실패·상한 초과) — 바꾸지 않았고 다음 sweep 에서 다시 대상이 된다.
+    for (const d of body.deferred ?? []) {
+      out(`DEFERRED ${JSON.stringify({ op: operationId, job: body.job, mode, id: d.id, reason: d.reason })}`);
+    }
     for (const anomaly of body.anomalies) {
       out(
         `ANOMALY ${JSON.stringify({
@@ -360,7 +423,10 @@ async function runSweep(args) {
 
     log(
       `[sweep] batch ${batches} 처리=${body.processed} 적용=${body.updated} 충돌=${body.conflicted} ` +
-        `남음=${body.remainingAfterCursor}`,
+        `남음=${body.remainingAfterCursor}` +
+        (body.listRank
+          ? ` 순서판정=${body.listRank.calls}회 재사용=${body.listRank.cacheHits} 실패=${body.listRank.failed} 본문밖=${body.listRank.notVisible ?? 0} 상한초과=${body.listRank.overLimit}`
+          : ""),
     );
 
     if (body.remainingAfterCursor === 0) {
@@ -396,25 +462,50 @@ async function runSweep(args) {
 
   const residualTotal = last?.residualTotal ?? null;
   const anomalySum = Object.values(totals.anomalies).reduce((a, b) => a + b, 0);
+  const deferredSum = Object.values(totals.deferred).reduce((a, b) => a + b, 0);
   // 상한 도달 판정은 "루프가 break 없이 빠져나왔는가" 로만 한다. 정확히 maxBatches 번째
   // 배치에서 정상 종료한 실행을 거짓 실패로 만들지 않기 위해서다.
   const status = completed ? "completed" : "batch-limit";
   out(`SUMMARY ${JSON.stringify(summary({ status, lastCursor: cursor }))}`);
   log(
     `[sweep] 종료 status=${status} 처리=${totals.processed} 적용=${totals.updated} ` +
-      `충돌=${totals.conflicted} anomaly=${anomalySum} 잔여=${residualTotal}`,
+      `충돌=${totals.conflicted} anomaly=${anomalySum} 잔여=${residualTotal}` +
+      (listRank !== null
+        ? ` 순서판정=${listRank.calls}회 파일사용=${listRank.fromFile} 파일거부=${listRank.fileRejected} 적용시각전=${listRank.keptBeforeWindow} 실패=${listRank.failed} 본문밖=${listRank.notVisible} 상한초과=${listRank.overLimit} 미룸=${deferredSum}`
+        : ""),
   );
 
   if (!completed) {
     log("[sweep] 경고 — 배치 상한에 도달했다. 남은 대상이 있을 수 있으니 잔여를 확인할 것");
     return 1;
   }
-  if (args.apply && residualTotal !== null && residualTotal !== anomalySum + totals.conflicted) {
+  // 미룬 행(분류기 실패·상한 초과)도 소스 버전 그대로 남으므로 잔여에 들어간다.
+  const expectedResidual = anomalySum + totals.conflicted + deferredSum;
+  if (args.apply && residualTotal !== null && residualTotal !== expectedResidual) {
     log(
-      `[sweep] 경고 — 잔여(${residualTotal})가 anomaly+충돌(${anomalySum + totals.conflicted})과 다르다. 재스윕으로 확인할 것`,
+      `[sweep] 경고 — 잔여(${residualTotal})가 anomaly+충돌+미룸(${expectedResidual})과 다르다. 재스윕으로 확인할 것`,
     );
   }
   return 0;
+}
+
+/** 배치별 소개 순서 판정 집계를 더한다(분포는 키별 합). */
+function mergeListRankStats(acc, add) {
+  const base = acc ?? { needed: 0, cacheHits: 0, calls: 0, failed: 0, notVisible: 0, overLimit: 0, fromFile: 0, fileRejected: 0, keptBeforeWindow: 0, distribution: {} };
+  const distribution = { ...base.distribution };
+  for (const [k, v] of Object.entries(add.distribution ?? {})) distribution[k] = (distribution[k] ?? 0) + v;
+  return {
+    needed: base.needed + (add.needed ?? 0),
+    cacheHits: base.cacheHits + (add.cacheHits ?? 0),
+    calls: base.calls + (add.calls ?? 0),
+    failed: base.failed + (add.failed ?? 0),
+    notVisible: base.notVisible + (add.notVisible ?? 0),
+    overLimit: base.overLimit + (add.overLimit ?? 0),
+    fromFile: base.fromFile + (add.fromFile ?? 0),
+    fileRejected: base.fileRejected + (add.fileRejected ?? 0),
+    keptBeforeWindow: base.keptBeforeWindow + (add.keptBeforeWindow ?? 0),
+    distribution,
+  };
 }
 
 /* ============================================================

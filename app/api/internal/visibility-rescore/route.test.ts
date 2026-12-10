@@ -416,10 +416,33 @@ vi.mock("drizzle-orm", async (importOriginal) => {
   return { ...actual, ...H.ops };
 });
 
+/**
+ * v19 잡 전용 — 소개 순서 재판정이 부르는 감성 분류기 대역. 기본은 null(실패)이고 각 시험이 impl 을
+ * 갈아 끼운다. 수집 경로 시험(buildAutoRunValues)은 분류기를 인자로 주입하므로 이 대역을 쓰지 않는다.
+ */
+const L = vi.hoisted(() => ({
+  impl: null as
+    | null
+    | ((p: { answerText: string; brandName: string; brandAliases?: string[] }) => Promise<unknown>),
+  calls: [] as { answerText: string; brandName: string; brandAliases?: string[] }[],
+}));
+vi.mock("@/lib/server/llm-sentiment", () => ({
+  classifySentiment: async (p: { answerText: string; brandName: string; brandAliases?: string[] }) => {
+    L.calls.push(p);
+    return L.impl ? L.impl(p) : null;
+  },
+}));
+
 // 모킹 이후 import.
 import { POST } from "./route";
 import { RESCORE_JOBS, jobHash, promptKey } from "@/lib/server/visibility-rescore-jobs";
-import { SCORE_SETS, calcVisibilityWithSet, deriveMentionInputs } from "@/lib/server/visibility-score-sets";
+import {
+  SCORE_SETS,
+  calcVisibilityWithSet,
+  deriveMentionInputs,
+  deriveProseMentionInputs,
+} from "@/lib/server/visibility-score-sets";
+import { _clearListRankCache } from "@/lib/server/list-rank-rescore";
 import { _clearOwnedVideoCache } from "@/lib/server/brand-youtube-videos";
 // 결함 D2 동치 테스트(파일 끝) 전용 — 수집 경로 채점을 진짜 함수로 돌린다.
 import { buildAutoRunValues, buildScoringContext, type AutoRunTarget } from "@/lib/server/automation-runner";
@@ -715,8 +738,8 @@ describe("(i) 도달 제어·인증 게이트", () => {
 
   it("없는 잡 id → 400", async () => {
     // ⛔ D0-b(계획 §5 Step 6) — v15 는 이제 등록된 잡이다. 2026-09-23 개정으로 v16 도,
-    // 2026-09-24 개정으로 v17 도, 2026-11-19 개정으로 v18 도 등록됐다. 없는 잡 id 예시는 v19 로.
-    expect((await POST(post({ job: "v19" }))).status).toBe(400);
+    // 2026-09-24 개정으로 v17 도, 2026-11-19 개정으로 v18, 2026-12-10 개정으로 v19 도 등록됐다. 없는 잡 id 예시는 v20 으로.
+    expect((await POST(post({ job: "v20" }))).status).toBe(400);
     expect((await POST(post({ job: "v14t" }))).status).toBe(400);
     expect((await POST(post({ job: "v13t" }))).status).toBe(400);
     expect((await POST(post({ job: "v15t" }))).status).toBe(400);
@@ -2419,7 +2442,7 @@ describe("수집 시점 v17a 점수 = v17 재산출 잡 결과 (결함 D2 동치
     const v15pre = await (await POST(post({ job: "v15", preflight: true }))).json();
     expect(v15pre.outOfScopeCount).toBe(1); // 99
     expect(v15pre.clean).toBe(false);
-    expect(v15pre.acceptedVersions).toEqual([14, 15, 16, 17, 18]);
+    expect(v15pre.acceptedVersions).toEqual([14, 15, 16, 17, 18, 19]);
     const v16pre = await (await POST(post({ job: "v16", preflight: true }))).json();
     expect(v16pre.outOfScopeCount).toBe(2); // 14(v15 를 먼저 돌려야 함) · 99
     expect(v16pre.clean).toBe(false);
@@ -2440,7 +2463,7 @@ describe("수집 시점 v17a 점수 = v17 재산출 잡 결과 (결함 D2 동치
     const b = await (await POST(post({ job: "v12", preflight: true }))).json();
     expect(b.outOfScopeCount).toBe(3); // 8/15 의 14 · 8/15 의 17 · 99
     expect(b.clean).toBe(false);
-    expect(b.acceptedVersions).toEqual([10, 12, 14, 15, 16, 17, 18]); // 표시용 목록 — 행별 판정은 따로
+    expect(b.acceptedVersions).toEqual([10, 12, 14, 15, 16, 17, 18, 19]); // 표시용 목록 — 행별 판정은 따로
 
     // 문제 행을 빼면 9월 22일의 17 은 정상으로 남아 clean=true 가 된다.
     H.store.runs = H.store.runs.filter((r) => ![id(2), id(3), id(5)].includes(r.id as string));
@@ -2688,5 +2711,424 @@ describe("v18 잡 — 소스 버전 10·12·14·17 · 버전별 판정 경로 ·
     const b = await (await POST(post({ job: "v18", dryRun: true, batchSize: 200 }))).json();
     expect(b.anomalies).toHaveLength(0);
     expect(b.changes.map((c: { after: number }) => c.after)).toEqual(cases.map((c) => c.expected));
+  });
+});
+
+/* ============================================================
+ * v19 잡 — 2026-12-10 v19a(중립 하위 순위 60 · 본문 URL·인용·링크만 20)
+ * ============================================================ */
+
+describe("v19 잡 — 소스 버전 18 · 생성 시각별 판정 경로 · 중립 행만 소개 순서 재판정 · 목표 v19a", () => {
+  const MB_CONFIG = {
+    brandName: "매직바디",
+    brandAliases: "국제재활필라테스협회, magicbody",
+    websites: [] as string[],
+  };
+  const MB_TERMS = ["매직바디", "국제재활필라테스협회", "magicbody"];
+  const MB_GEN_PROMPT = "필라테스 강사 자격증 어디서 따나요";
+  const MB_BRANDED_PROMPT = "매직바디 자격증 어때요";
+  const LINK_ONLY =
+    "필라테스 자격증은 협회마다 과정이 다릅니다. 참고: www.magicbodypilates.co.kr\nYouTube ·매직바디 | 국제재활필라테스협회 +1";
+  const PROSE_A = "추천 기관: 매직바디 (국제재활필라테스협회) 특징: 재활 중심 커리큘럼으로 체계적입니다.";
+  const PROSE_B = "1. KPA 2. 리본필라테스 3. STOTT 4. 매직바디 — 재활 중심 과정을 운영하는 곳들입니다.";
+  const PROSE_C = "매직바디는 재활 필라테스 강사 과정을 운영하는 교육기관입니다. 기수제로 진행됩니다.";
+  const PROSE_D = "국내 교육기관으로는 KPA, 매직바디, 리본필라테스 등이 있습니다. 과정 길이는 서로 다릅니다.";
+  const NO_MENTION = "자격증 과정은 협회마다 다릅니다. 체험 수업을 먼저 들어 보세요.";
+  const at = (iso: string) => new Date(iso);
+
+  const useMagicBodyWorkspace = () => {
+    H.store.workspaces.length = 0;
+    H.store.workspaces.push({ id: WS_PROD, brandConfig: MB_CONFIG, isProduction: true });
+  };
+
+  /** 버전 18(v18a)로 저장됐을 점수 — 본문 언급 수까지 넣어 v18a 로 계산한다. */
+  const storedV18 = (
+    answer: string,
+    sentiment: "positive" | "neutral" | "negative" | "not-mentioned",
+    isTopRanked: boolean,
+    extra: { hasPressCitation?: boolean; hasSocialCitation?: boolean } = {},
+  ) =>
+    calcVisibilityWithSet(
+      {
+        ...deriveMentionInputs(answer, MB_TERMS),
+        proseMentions: deriveProseMentionInputs(answer, MB_TERMS).mentions,
+        hasBodyUrl: false,
+        hasCitationOnly: false,
+        sentiment,
+        isTopRanked,
+        isStronglyRecommended: false,
+        isBrandedQuery: false,
+        hasPressCitation: extra.hasPressCitation ?? false,
+        hasSocialCitation: extra.hasSocialCitation ?? false,
+      },
+      SCORE_SETS.v18a,
+    );
+
+  const rankOf: Record<string, number | null | "fail"> = {
+    [PROSE_A]: 2,
+    [PROSE_B]: 4,
+    [PROSE_C]: null,
+    [PROSE_D]: "fail",
+  };
+  const classifierByAnswer = () => {
+    L.impl = async (p) => {
+      const r = rankOf[p.answerText];
+      if (r === "fail" || r === undefined) return null;
+      // 재산출은 감성·1순위를 쓰지 않는다 — 일부러 저장값과 다른 감성을 돌려줘도 점수는 저장 감성 기준이다.
+      return { sentiment: "positive", isTopRanked: true, isStronglyRecommended: true, listRank: r } satisfies LlmClassification;
+    };
+  };
+
+  beforeEach(() => {
+    L.impl = null;
+    L.calls.length = 0;
+    _clearListRankCache();
+  });
+
+  type ChangeRow = { id: string; before: number; after: number; fromVersion: number; toVersion: number };
+  const byIdOf = (b: { changes: ChangeRow[] }) => new Map<string, ChangeRow>(b.changes.map((c) => [c.id, c]));
+
+  it("meta: 소스 18 · 목표 19/v19a · 브랜드명 질문 제외 · KST 8/1 부터", async () => {
+    const body = await (await POST(post({ job: "v19", meta: true }))).json();
+    expect(body.sourceVersions).toEqual([18]);
+    expect(body.targetVersion).toBe(19);
+    expect(body.targetSet).toBe("v19a");
+    expect(body.informationalOnly).toBe(true);
+    expect(body.windowFromUtc).toBe("2026-07-31T15:00:00.000Z");
+    expect(body.windowToUtc).toBeNull();
+    expect(body.jobHash).toBe(jobHash("v19"));
+  });
+
+  it("계산만(상한 생략): 분류기를 부르지 않고 중립 행만 미룬다 — 나머지는 새 배점으로 바로 계산", async () => {
+    useMagicBodyWorkspace();
+    seedRun(1, { version: 18, score: storedV18(LINK_ONLY, "neutral", false), createdAt: at("2026-08-05T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: LINK_ONLY, sentiment: "neutral" });
+    seedRun(2, { version: 18, score: storedV18(PROSE_A, "neutral", false), createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "neutral" });
+    seedRun(3, { version: 18, score: storedV18(PROSE_A, "positive", true), createdAt: at("2026-11-12T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "positive" });
+    seedRun(4, { version: 18, score: storedV18(PROSE_A, "positive", false), createdAt: at("2026-11-13T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "positive" });
+    seedRun(5, { version: 18, score: storedV18(PROSE_A, "negative", false), createdAt: at("2026-11-14T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "negative" });
+    seedRun(6, { version: 18, score: storedV18(NO_MENTION, "not-mentioned", false, { hasPressCitation: true }), createdAt: at("2026-11-15T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: NO_MENTION, sentiment: "not-mentioned", citedPressDomains: ["press-wire.example"] });
+    // 브랜드명 질문 — 대상 밖
+    seedRun(7, { version: 18, score: 34, createdAt: at("2026-11-16T03:00:00.000Z"), promptText: MB_BRANDED_PROMPT, answer: PROSE_A, sentiment: "positive" });
+    // 버전 17(v18 이 못 옮긴 행) — 소스 버전이 아니라 대상 밖
+    seedRun(8, { version: 17, score: 66, createdAt: at("2026-11-17T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "neutral" });
+
+    expect([storedV18(LINK_ONLY, "neutral", false), storedV18(PROSE_A, "neutral", false)]).toEqual([35, 70]);
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200 }))).json();
+    expect(b.anomalies).toHaveLength(0);
+    expect(b.processed).toBe(6);
+    expect(L.calls).toHaveLength(0);
+    expect(b.classifyBudget).toBe(0);
+    const byId = byIdOf(b);
+    expect(byId.get(id(1))).toMatchObject({ before: 35, after: 20, fromVersion: 18, toVersion: 19 });
+    expect(byId.has(id(2))).toBe(false);
+    expect(byId.get(id(3))).toMatchObject({ before: 95, after: 95 });
+    expect(byId.get(id(4))).toMatchObject({ before: 85, after: 85 });
+    expect(byId.get(id(5))).toMatchObject({ before: 30, after: 30 });
+    expect(byId.get(id(6))).toMatchObject({ before: 40, after: 40 });
+    expect(b.deferred).toEqual([{ id: id(2), reason: "list-rank-over-limit" }]);
+    expect(b.deferredCounts).toEqual({ "list-rank-over-limit": 1 });
+    expect(b.listRank).toMatchObject({ needed: 1, calls: 0, cacheHits: 0, failed: 0, overLimit: 1 });
+  });
+
+  it("상한을 주면 중립 행만 부른다 — 같은 응답은 1회 · 4번째 이하 60 · 3번째 이내·순서 없음 70 · 실패는 미룸", async () => {
+    useMagicBodyWorkspace();
+    classifierByAnswer();
+    const neutral70 = (n: number, answer: string, iso: string) =>
+      seedRun(n, { version: 18, score: storedV18(answer, "neutral", false), createdAt: at(iso), promptText: MB_GEN_PROMPT, answer, sentiment: "neutral" });
+    neutral70(1, PROSE_B, "2026-11-11T03:00:00.000Z");
+    neutral70(2, PROSE_B, "2026-11-12T03:00:00.000Z"); // 같은 응답 — 다시 부르지 않는다
+    neutral70(3, PROSE_A, "2026-11-13T03:00:00.000Z");
+    neutral70(4, PROSE_C, "2026-11-14T03:00:00.000Z");
+    neutral70(5, PROSE_D, "2026-11-15T03:00:00.000Z");
+    // 긍정 행 — 순서와 무관하므로 부르지 않는다
+    seedRun(6, { version: 18, score: storedV18(PROSE_B, "positive", false), createdAt: at("2026-11-16T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_B, sentiment: "positive" });
+
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 10 }))).json();
+    expect(b.anomalies).toHaveLength(0);
+    expect(L.calls.map((c) => c.answerText)).toEqual([PROSE_B, PROSE_A, PROSE_C, PROSE_D]);
+    // 수집 경로와 같은 브랜드 이름 순서(첫 값이 본명)
+    expect(L.calls[0].brandName).toBe("매직바디");
+    expect(L.calls[0].brandAliases).toContain("국제재활필라테스협회");
+    const byId = byIdOf(b);
+    expect(byId.get(id(1))).toMatchObject({ before: 70, after: 60 });
+    expect(byId.get(id(2))).toMatchObject({ before: 70, after: 60 });
+    expect(byId.get(id(3))).toMatchObject({ before: 70, after: 70 });
+    expect(byId.get(id(4))).toMatchObject({ before: 70, after: 70 });
+    expect(byId.has(id(5))).toBe(false);
+    expect(byId.get(id(6))).toMatchObject({ before: 85, after: 85 });
+    expect(b.changes.map((c: ChangeRow) => c.id)).toEqual([id(1), id(2), id(3), id(4), id(6)]); // 행 순서 유지
+    expect(b.deferred).toEqual([{ id: id(5), reason: "list-rank-failed" }]);
+    expect(b.listRank).toEqual({
+      needed: 5,
+      cacheHits: 0,
+      calls: 4,
+      failed: 1,
+      notVisible: 0,
+      overLimit: 0,
+      distribution: { "4+": 2, "2": 1, null: 1 },
+      fromFile: 0,
+      fileRejected: 0,
+      keptBeforeWindow: 0,
+    });
+
+    // 같은 프로세스에서 다시 돌리면 성공한 판정은 다시 쓰고, 실패한 응답만 다시 부른다.
+    const b2 = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 10 }))).json();
+    expect(L.calls.map((c) => c.answerText)).toEqual([PROSE_B, PROSE_A, PROSE_C, PROSE_D, PROSE_D]);
+    expect(b2.listRank).toMatchObject({ needed: 5, cacheHits: 4, calls: 1, failed: 1 });
+    expect(byIdOf(b2).get(id(1))).toMatchObject({ after: 60 });
+  });
+
+  it("상한은 실제 호출 수다 — 넘는 응답은 부르지 않고 미룬다", async () => {
+    useMagicBodyWorkspace();
+    classifierByAnswer();
+    seedRun(1, { version: 18, score: 70, createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_B, sentiment: "neutral" });
+    seedRun(2, { version: 18, score: 70, createdAt: at("2026-11-12T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "neutral" });
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 1 }))).json();
+    expect(L.calls).toHaveLength(1);
+    expect(byIdOf(b).get(id(1))).toMatchObject({ after: 60 });
+    expect(b.deferred).toEqual([{ id: id(2), reason: "list-rank-over-limit" }]);
+    expect(b.listRank).toMatchObject({ calls: 1, overLimit: 1 });
+  });
+
+  it("판정 경로는 생성 시각으로 고른다 — KST 9/21 이전 행은 저장 소셜 증거를 읽지 않아 20, 이후 행은 30", async () => {
+    useMagicBodyWorkspace();
+    // 둘 다 링크만 + 저장 소셜 증거. v18 은 이전 행을 옛 판정(소셜 미반영 → 최소 35), 이후 행을 저장
+    // 증거(소셜 30 · 최소 35 → 35)로 매겼다 — 저장 점수는 둘 다 35 지만 만든 경로가 다르다.
+    seedRun(1, { version: 18, score: 35, createdAt: at("2026-09-20T14:59:59.000Z"), promptText: MB_GEN_PROMPT, answer: LINK_ONLY, sentiment: "neutral", citedSocialDomains: ["blog.example"] });
+    seedRun(2, { version: 18, score: 35, createdAt: at("2026-09-20T15:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: LINK_ONLY, sentiment: "neutral", citedSocialDomains: ["blog.example"] });
+    // 이전 행 · 본문 언급 없음 · 저장 소셜 증거 — 옛 판정이면 v18 점수 0 이 그대로 재현된다(이후 행이었다면 30).
+    seedRun(3, { version: 18, score: 0, createdAt: at("2026-09-01T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: NO_MENTION, sentiment: "not-mentioned", citedSocialDomains: ["blog.example"] });
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200 }))).json();
+    expect(b.anomalies).toHaveLength(0);
+    const byId = byIdOf(b);
+    expect(byId.get(id(1))).toMatchObject({ before: 35, after: 20 });
+    expect(byId.get(id(2))).toMatchObject({ before: 35, after: 30 });
+    expect(byId.get(id(3))).toMatchObject({ before: 0, after: 0 });
+  });
+
+  it("저장(apply)은 상한 생략 시 제한 없이 부르고, 미룬 행은 버전 18·점수 그대로 남는다", async () => {
+    useMagicBodyWorkspace();
+    classifierByAnswer();
+    seedRun(1, { version: 18, score: 35, createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: LINK_ONLY, sentiment: "neutral" });
+    seedRun(2, { version: 18, score: 70, createdAt: at("2026-11-12T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_B, sentiment: "neutral" });
+    seedRun(3, { version: 18, score: 70, createdAt: at("2026-11-13T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_D, sentiment: "neutral" });
+    const b = await (await POST(post({ job: "v19", apply: true, batchSize: 200 }))).json();
+    expect(b.classifyBudget).toBeNull();
+    expect(b.updated).toBe(2);
+    expect(b.changes).toEqual([
+      expect.objectContaining({ id: id(1), before: 35, after: 20, fromVersion: 18, toVersion: 19 }),
+      expect.objectContaining({ id: id(2), before: 70, after: 60, fromVersion: 18, toVersion: 19 }),
+    ]);
+    const rowOf = (n: number) => H.store.runs.find((r) => r.id === id(n));
+    expect(rowOf(1)).toMatchObject({ visibilityScore: 20, scoreVersion: 19, sentiment: "neutral" });
+    expect(rowOf(2)).toMatchObject({ visibilityScore: 60, scoreVersion: 19, sentiment: "neutral" });
+    expect(rowOf(3)).toMatchObject({ visibilityScore: 70, scoreVersion: 18 });
+    // 미룬 행은 잔여로 남아 다음 sweep 의 대상이 된다.
+    expect(b.residualTotal).toBe(1);
+    expect(b.deferredCounts).toEqual({ "list-rank-failed": 1 });
+  });
+
+  it("classifyLimit 형식 오류는 400", async () => {
+    for (const bad of [-1, 1.5, "3", 1_000_001]) {
+      const res = await POST(post({ job: "v19", dryRun: true, classifyLimit: bad }));
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("invalid_classify_limit");
+    }
+  });
+
+  it("소개 순서를 쓰지 않는 잡(v18)은 응답 형식이 그대로고 분류기를 부르지 않는다", async () => {
+    useMagicBodyWorkspace();
+    seedRun(1, { version: 17, score: 66, createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: PROSE_A, sentiment: "neutral" });
+    const b = await (await POST(post({ job: "v18", dryRun: true, batchSize: 200, classifyLimit: 5 }))).json();
+    expect(b.listRank).toBeUndefined();
+    expect(b.deferred).toBeUndefined();
+    expect(L.calls).toHaveLength(0);
+  });
+
+  it("수집 시점 v19a 점수 = v18a 로 수집한 행을 v19 로 재산출한 점수(분류기가 같은 순서를 낼 때)", async () => {
+    useMagicBodyWorkspace();
+    const BRAND: BrandConfig = { ...MB_CONFIG, industry: "", keywords: "", description: "" };
+    const ctxOf = (sw: ScoringSetSwitchValue) =>
+      buildScoringContext(WS_PROD, { brandConfig: { ...BRAND, scoringSetSwitch: sw }, competitors: [] }, new Set());
+    const target: AutoRunTarget = {
+      workspaceId: WS_PROD,
+      scheduleId: null,
+      promptText: MB_GEN_PROMPT,
+      provider: "chatgpt",
+      intervalSlot: "2026-12-10T12",
+      geolocation: null,
+    };
+    const cases: { answer: string; llm: LlmClassification; expected: number }[] = [
+      { answer: LINK_ONLY, llm: { sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: 5 }, expected: 20 },
+      { answer: PROSE_B, llm: { sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: 4 }, expected: 60 },
+      { answer: PROSE_A, llm: { sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: 3 }, expected: 70 },
+      { answer: PROSE_C, llm: { sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: null }, expected: 70 },
+      { answer: PROSE_D, llm: { sentiment: "positive", isTopRanked: true, isStronglyRecommended: false, listRank: 9 }, expected: 95 },
+    ];
+    // 재산출 분류기 대역 — 수집 때와 같은 순서를 낸다.
+    L.impl = async (p) => cases.find((c) => c.answer === p.answerText)?.llm ?? null;
+    let n = 0;
+    for (const c of cases) {
+      n += 1;
+      const result = { answer: c.answer, sources: [], citations: [], cached: false };
+      const classify = async () => c.llm;
+      const v18 = await buildAutoRunValues(ctxOf("v18a"), target, result, 0, { classifySentiment: classify });
+      const v19 = await buildAutoRunValues(ctxOf("v19a"), target, result, 0, { classifySentiment: classify });
+      expect(v18.scoreVersion).toBe(18);
+      expect(v19.scoreVersion).toBe(19);
+      expect(v19.visibilityScore).toBe(c.expected);
+      seedRun(n, {
+        version: 18,
+        score: v18.visibilityScore,
+        createdAt: at(`2026-12-0${n}T03:00:00.000Z`),
+        promptText: MB_GEN_PROMPT,
+        sentiment: v18.sentiment,
+        answer: v18.answer ?? undefined,
+      });
+    }
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 100 }))).json();
+    expect(b.anomalies).toHaveLength(0);
+    expect(b.deferred).toEqual([]);
+    expect(b.changes.map((c: ChangeRow) => c.after)).toEqual(cases.map((c) => c.expected));
+  });
+});
+
+describe("v19 잡 — 검수 반영(2번 형식 오류 순서 · 3번 본문 상한 밖 브랜드)", () => {
+  const MB_CONFIG = { brandName: "매직바디", brandAliases: "국제재활필라테스협회, magicbody", websites: [] as string[] };
+  const MB_GEN_PROMPT = "필라테스 강사 자격증 어디서 따나요";
+  const at = (iso: string) => new Date(iso);
+  const BAD = "국내 교육기관으로는 KPA, 리본필라테스, STOTT, 매직바디 등이 있습니다. 과정 길이는 다릅니다.";
+  const MISSING = "추천 기관은 리본필라테스, 매직바디, KPA 입니다. 지역마다 수업 시간이 다릅니다.";
+  const NEAR = "가".repeat(4390) + " 1. KPA 2. 리본 3. STOTT 4. 매직바디 과정을 운영합니다." + "나".repeat(800);
+  const FAR = "가".repeat(9000) + " 1. KPA 2. 리본 3. STOTT 4. 매직바디 과정을 운영합니다.";
+
+  beforeEach(() => {
+    L.impl = null;
+    L.calls.length = 0;
+    _clearListRankCache();
+    H.store.workspaces.length = 0;
+    H.store.workspaces.push({ id: WS_PROD, brandConfig: MB_CONFIG, isProduction: true });
+  });
+
+  it("순서 필드가 형식이 잘못됐거나 없으면 70·버전 19 로 적용하지 않고 실패로 남긴다 — 다음 sweep 에서 다시 부른다", async () => {
+    L.impl = async (p) => {
+      const head = { sentiment: "neutral" as const, isTopRanked: false, isStronglyRecommended: false };
+      if (p.answerText === BAD) return { ...head, listRank: null, listRankValid: false } satisfies LlmClassification;
+      if (p.answerText === MISSING) return head;
+      return null;
+    };
+    seedRun(1, { version: 18, score: 70, createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: BAD, sentiment: "neutral" });
+    seedRun(2, { version: 18, score: 70, createdAt: at("2026-11-12T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: MISSING, sentiment: "neutral" });
+    const b = await (await POST(post({ job: "v19", apply: true, batchSize: 200 }))).json();
+    expect(b.updated).toBe(0);
+    expect(b.deferred).toEqual([
+      { id: id(1), reason: "list-rank-failed" },
+      { id: id(2), reason: "list-rank-failed" },
+    ]);
+    expect(b.listRank).toMatchObject({ calls: 2, failed: 2 });
+    for (const n of [1, 2]) {
+      expect(H.store.runs.find((r) => r.id === id(n))).toMatchObject({ visibilityScore: 70, scoreVersion: 18 });
+    }
+    const b2 = await (await POST(post({ job: "v19", apply: true, batchSize: 200 }))).json();
+    expect(b2.listRank).toMatchObject({ calls: 2, cacheHits: 0 }); // 실패는 남기지 않아 다시 부른다
+  });
+
+  it("브랜드가 4,000자 뒤에 처음 나와도 8,000자 안이면 판정한다 · 그 밖이면 부르지 않고 본문밖으로 남긴다", async () => {
+    L.impl = async (p) => (p.answerText === NEAR ? { sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: 4 } : null);
+    seedRun(1, { version: 18, score: 70, createdAt: at("2026-11-11T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: NEAR, sentiment: "neutral" });
+    seedRun(2, { version: 18, score: 70, createdAt: at("2026-11-12T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: FAR, sentiment: "neutral" });
+    const b = await (await POST(post({ job: "v19", apply: true, batchSize: 200 }))).json();
+    expect(L.calls.map((c) => c.answerText)).toEqual([NEAR]);
+    expect(b.changes).toEqual([expect.objectContaining({ id: id(1), before: 70, after: 60, toVersion: 19 })]);
+    expect(b.deferred).toEqual([{ id: id(2), reason: "list-rank-not-visible" }]);
+    expect(b.listRank).toMatchObject({ calls: 1, notVisible: 1 });
+    expect(H.store.runs.find((r) => r.id === id(2))).toMatchObject({ visibilityScore: 70, scoreVersion: 18 });
+  });
+});
+
+describe("v19 잡 — 범위 분리(소개 순서는 KST 11/02 부터) · 미리 판정한 순서 파일 재사용", () => {
+  const MB_CONFIG = { brandName: "매직바디", brandAliases: "국제재활필라테스협회, magicbody", websites: [] as string[] };
+  const MB_GEN_PROMPT = "필라테스 강사 자격증 어디서 따나요";
+  const at = (iso: string) => new Date(iso);
+  const LINK_ONLY =
+    "필라테스 자격증은 협회마다 과정이 다릅니다. 참고: www.magicbodypilates.co.kr\nYouTube ·매직바디 | 국제재활필라테스협회 +1";
+  const P1 = "1. KPA 2. 리본필라테스 3. STOTT 4. 매직바디 — 재활 중심 과정을 운영하는 곳들입니다.";
+  const P2 = "국내 교육기관으로는 KPA, 매직바디, 리본필라테스 등이 있습니다. 과정 길이는 서로 다릅니다.";
+  const P3 = "추천 기관은 리본필라테스, STOTT, KPA, 폴스타, 매직바디 입니다. 지역마다 수업 시간이 다릅니다.";
+  const neutral70 = (n: number, answer: string, iso: string, provider = "chatgpt") =>
+    seedRun(n, { version: 18, score: 70, createdAt: at(iso), promptText: MB_GEN_PROMPT, answer, sentiment: "neutral", provider });
+
+  beforeEach(() => {
+    L.impl = async () => ({ sentiment: "neutral", isTopRanked: false, isStronglyRecommended: false, listRank: 5 });
+    L.calls.length = 0;
+    _clearListRankCache();
+    H.store.workspaces.length = 0;
+    H.store.workspaces.push({ id: WS_PROD, brandConfig: MB_CONFIG, isProduction: true });
+  });
+
+  it("경계: KST 11/01 23:59 행은 분류기 없이 70 그대로(버전 19), KST 11/02 00:00 행은 파일 값 반영 · 링크만은 8/1 부터 20", async () => {
+    expect(RESCORE_JOBS.v19.listRankFromUtc).toBe("2026-11-01T15:00:00.000Z");
+    neutral70(1, P1, "2026-11-01T14:59:00.000Z");
+    neutral70(2, P1, "2026-11-01T15:00:00.000Z");
+    seedRun(3, { version: 18, score: 35, createdAt: at("2026-08-02T03:00:00.000Z"), promptText: MB_GEN_PROMPT, answer: LINK_ONLY, sentiment: "neutral" });
+    const listRanks = { [id(1)]: { provider: "chatgpt", listRank: 4 }, [id(2)]: { provider: "chatgpt", listRank: 4 } };
+    const b = await (await POST(post({ job: "v19", apply: true, batchSize: 200, listRanks }))).json();
+    expect(L.calls).toHaveLength(0);
+    expect(b.anomalies).toHaveLength(0);
+    const byId = new Map<string, { before: number; after: number; toVersion: number }>(
+      b.changes.map((c: { id: string; before: number; after: number; toVersion: number }) => [c.id, c]),
+    );
+    expect(byId.get(id(1))).toMatchObject({ before: 70, after: 70, toVersion: 19 });
+    expect(byId.get(id(2))).toMatchObject({ before: 70, after: 60, toVersion: 19 });
+    expect(byId.get(id(3))).toMatchObject({ before: 35, after: 20, toVersion: 19 });
+    expect(b.listRank).toMatchObject({ fromFile: 1, keptBeforeWindow: 1, calls: 0, needed: 0 });
+  });
+
+  it("파일에 있는 행은 분류기 호출 0 · 파일에 없는 11/02 이후 행만 부른다 · null 은 70", async () => {
+    neutral70(1, P1, "2026-11-10T03:00:00.000Z");
+    neutral70(2, P2, "2026-11-11T03:00:00.000Z");
+    neutral70(3, P3, "2026-12-09T03:00:00.000Z"); // 판정 뒤 새로 들어온 행 — 파일에 없다
+    const listRanks = { [id(1)]: { provider: "chatgpt", listRank: 4 }, [id(2)]: { provider: "chatgpt", listRank: null } };
+    const b = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 10, listRanks }))).json();
+    expect(L.calls.map((c) => c.answerText)).toEqual([P3]);
+    expect(b.changes.map((c: { id: string; after: number }) => [c.id, c.after])).toEqual([
+      [id(1), 60],
+      [id(2), 70],
+      [id(3), 60],
+    ]);
+    expect(b.listRank).toMatchObject({ fromFile: 2, calls: 1, needed: 1 });
+    // 같은 파일로 다시 돌려도 파일 행은 부르지 않는다(분류기로 판정한 행은 메모리 재사용).
+    const b2 = await (await POST(post({ job: "v19", dryRun: true, batchSize: 200, classifyLimit: 10, listRanks }))).json();
+    expect(L.calls).toHaveLength(1);
+    expect(b2.listRank).toMatchObject({ fromFile: 2, calls: 0, cacheHits: 1 });
+  });
+
+  it("파일 값이 실패 표시이거나 공급자가 맞지 않으면 분류기를 부르지 않고 실패로 남긴다(버전 18 유지)", async () => {
+    neutral70(1, P1, "2026-11-10T03:00:00.000Z");
+    neutral70(2, P2, "2026-11-11T03:00:00.000Z", "gemini");
+    const listRanks = { [id(1)]: { invalid: true }, [id(2)]: { provider: "chatgpt", listRank: 4 } };
+    const b = await (await POST(post({ job: "v19", apply: true, batchSize: 200, listRanks }))).json();
+    expect(L.calls).toHaveLength(0);
+    expect(b.updated).toBe(0);
+    expect(b.deferred).toEqual([
+      { id: id(1), reason: "list-rank-file-invalid" },
+      { id: id(2), reason: "list-rank-file-mismatch" },
+    ]);
+    expect(b.listRank).toMatchObject({ fileRejected: 2 });
+    for (const n of [1, 2]) expect(H.store.runs.find((r) => r.id === id(n))).toMatchObject({ visibilityScore: 70, scoreVersion: 18 });
+  });
+
+  it("listRanks 모양이 틀리면 400", async () => {
+    for (const bad of [
+      [],
+      { "not-a-uuid": { provider: "chatgpt", listRank: 1 } },
+      { [id(1)]: { provider: "chatgpt", listRank: 0 } },
+      { [id(1)]: { provider: "chatgpt", listRank: "4" } },
+      { [id(1)]: { listRank: 2 } },
+    ]) {
+      const res = await POST(post({ job: "v19", dryRun: true, listRanks: bad }));
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("invalid_list_ranks");
+    }
   });
 });

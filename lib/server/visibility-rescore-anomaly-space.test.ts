@@ -663,7 +663,7 @@ describe("v19 잡 조합 — 소스 버전 18(v18a) → v19a (2026-12-10)", () =
               } else if (rawBase.sentiment === "negative") {
                 expected = t19.negative;
               } else {
-                expected = listRank !== null && listRank >= t19.lowerRankFrom! ? t19.neutralLowerRank! : t19.neutral;
+                expected = t19.neutral; // 순서 규칙 없음 — 몇 번째로 소개돼도 중립 70
               }
               expect(res.targetScore).toBe(expected);
               checked += 1;
@@ -675,40 +675,20 @@ describe("v19 잡 조합 — 소스 버전 18(v18a) → v19a (2026-12-10)", () =
     expect(checked).toBeGreaterThan(5000);
   });
 
-  it("버전 19 저장 점수 60 은 중립 하위 순위에서만 나온다(브랜드명 질문 분기 포함) — 다음 재산출에서 다른 조합과 겹치지 않는다", () => {
-    const sources = new Set<string>();
-    for (const rawBase of inputSpace()) {
-      for (const hasPressCitation of [false, true])
-        for (const hasSocialCitation of [false, true])
-          for (const proseMentions of rawBase.mentions > 0 ? [0, rawBase.mentions] : [0])
-            for (const listRank of [null, 1, 3, 4, 7])
-              for (const flags of RANKING_COMBOS) {
-                const inp = { ...rawBase, hasPressCitation, hasSocialCitation, proseMentions, listRank, ...flags };
-                if (calcVisibilityWithSet(inp, SCORE_SETS.v19a) !== 60) continue;
-                sources.add(
-                  JSON.stringify({
-                    branded: rawBase.isBrandedQuery,
-                    prose: proseMentions > 0,
-                    top: flags.isTopRanked,
-                    neutralLike: rawBase.sentiment === "neutral" || rawBase.sentiment === "not-mentioned",
-                    lowRank: listRank !== null && listRank >= 4,
-                  }),
-                );
-              }
-    }
-    expect([...sources]).toEqual([JSON.stringify({ branded: false, prose: true, top: false, neutralLike: true, lowRank: true })]);
-    // 일반 질의 v19a 점수의 전체 값 집합 — 60·70 이 서로 다른 칸이라 순서 구분이 저장 점수에 남는다.
+  it("버전 19 저장 점수 60 은 나오지 않는다 · 일반 질의 값 집합(순서 규칙 없음)", () => {
     const values = new Set<number>();
     for (const rawBase of inputSpace()) {
-      if (rawBase.isBrandedQuery) continue;
       for (const proseMentions of rawBase.mentions > 0 ? [0, rawBase.mentions] : [0])
-        for (const listRank of [null, 5])
+        for (const listRank of [null, 1, 5])
           for (const flags of RANKING_COMBOS)
             for (const hasPressCitation of [false, true])
-              for (const hasSocialCitation of [false, true])
-                values.add(calcVisibilityWithSet({ ...rawBase, proseMentions, listRank, hasPressCitation, hasSocialCitation, ...flags }, SCORE_SETS.v19a));
+              for (const hasSocialCitation of [false, true]) {
+                const v = calcVisibilityWithSet({ ...rawBase, proseMentions, listRank, hasPressCitation, hasSocialCitation, ...flags }, SCORE_SETS.v19a);
+                expect(v).not.toBe(60);
+                if (!rawBase.isBrandedQuery) values.add(v);
+              }
     }
-    expect([...values].sort((a, b) => a - b)).toEqual([0, 20, 30, 40, 60, 70, 85, 95]);
+    expect([...values].sort((a, b) => a - b)).toEqual([0, 20, 30, 40, 70, 85, 95]);
   });
 
   it("버전 19 저장 점수 20 은 본문 이름 없는 경우(본문 URL·출처 인용·링크만, 언론·소셜 없음)에서만 나온다(브랜드명 질문 분기 포함)", () => {

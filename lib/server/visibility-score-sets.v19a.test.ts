@@ -38,15 +38,13 @@ describe("v19a — 2026-12-10 사장님 결정 배점", () => {
     }
   });
 
-  it("중립 소개: 1～3번째 70 · 4번째 이하 60 · 순서 모름(null·생략) 70", () => {
-    expect(calcVisibilityWithSet(base({ listRank: 1 }), set)).toBe(70);
-    expect(calcVisibilityWithSet(base({ listRank: 3 }), set)).toBe(70);
-    expect(calcVisibilityWithSet(base({ listRank: 4 }), set)).toBe(60);
-    expect(calcVisibilityWithSet(base({ listRank: 12 }), set)).toBe(60);
-    expect(calcVisibilityWithSet(base({ listRank: null }), set)).toBe(70);
+  it("중립 소개는 소개 순서와 무관하게 70(순서 규칙 없음)", () => {
+    for (const listRank of [null, 1, 3, 4, 12]) {
+      expect(calcVisibilityWithSet(base({ listRank }), set)).toBe(70);
+      // 감성이 비었는데 본문 언급이 있는 드문 행도 중립으로 본다(v18a 와 같은 규칙)
+      expect(calcVisibilityWithSet(base({ sentiment: "not-mentioned", listRank }), set)).toBe(70);
+    }
     expect(calcVisibilityWithSet(base(), set)).toBe(70);
-    // 감성이 비었는데 본문 언급이 있는 드문 행도 중립으로 본다(v18a 와 같은 규칙) — 순서도 같이 적용
-    expect(calcVisibilityWithSet(base({ sentiment: "not-mentioned", listRank: 4 }), set)).toBe(60);
   });
 
   it("언급 0: 본문 URL 20 · 출처 인용 20 · 언론 40 · 블로그·소셜 30 · 없음 0 · 여럿이면 최댓값", () => {
@@ -85,17 +83,18 @@ describe("v19a — 2026-12-10 사장님 결정 배점", () => {
     const t = (text: string, sentiment: Sentiment, top: boolean, listRank: number | null) =>
       calcVisibilityFromText(text, MB, false, false, sentiment, top, false, false, SCORE_SETS.v19a, false, false, listRank);
     expect(t(LINK_ONLY, "neutral", false, 6)).toBe(20);
-    expect(t(PROSE, "neutral", false, 6)).toBe(60);
+    expect(t(PROSE, "neutral", false, 6)).toBe(70);
     expect(t(PROSE, "neutral", false, 2)).toBe(70);
     expect(t(PROSE, "neutral", false, null)).toBe(70);
-    expect(calcVisibilityFull(PROSE, MB, false, false, "neutral", false, false, false, "v19a", false, false, 4)).toBe(60);
+    expect(calcVisibilityFull(PROSE, MB, false, false, "neutral", false, false, false, "v19a", false, false, 4)).toBe(70);
     expect(calcVisibilityFull(PROSE, MB, false, false, "neutral", false, false, false, "v19a")).toBe(70);
   });
 });
 
-describe("v19a 를 뺀 모든 세트는 순서(listRank)를 읽지 않는다 — v18a 이하 결과 불변", () => {
+describe("어떤 세트도 순서(listRank)를 읽지 않는다 — v19a 포함", () => {
   it("입력 격자 전체에서 순서를 줘도 점수가 같다", () => {
-    const sets = SCORE_SET_IDS.filter((id) => id !== "v19a");
+    const sets = SCORE_SET_IDS;
+    expect(sets).toContain("v19a");
     expect(sets).toContain("v18a");
     let checked = 0;
     for (const id of sets)
@@ -118,11 +117,11 @@ describe("v19a 를 뺀 모든 세트는 순서(listRank)를 읽지 않는다 —
     expect([SCORE_SETS.v18a.genNoMentionBodyUrl, SCORE_SETS.v18a.genNoMentionCitation, SCORE_SETS.v18a.genNoMentionPress, SCORE_SETS.v18a.genNoMentionSocial]).toEqual([35, 35, 40, 30]);
   });
 
-  it("v19a 는 v18a 와 다섯 값만 다르다(본문 URL·인용·링크만 20 + 하위 순위 60·기준 4)", () => {
+  it("v19a 는 v18a 와 세 값만 다르다(본문 URL·인용·링크만 20)", () => {
     const { mentionTiers: t18, ...rest18 } = SCORE_SETS.v18a;
     const { mentionTiers: t19, ...rest19 } = SCORE_SETS.v19a;
     expect({ ...rest19, genNoMentionBodyUrl: 35, genNoMentionCitation: 35 }).toEqual(rest18);
-    expect(t19).toEqual({ ...t18, linkOnlyFloor: 20, neutralLowerRank: 60, lowerRankFrom: 4 });
+    expect(t19).toEqual({ ...t18, linkOnlyFloor: 20 });
   });
 
   it("스위치 v18a 로 두면 분류기가 순서를 내도 지금과 같다 · v19a 는 버전 19", () => {

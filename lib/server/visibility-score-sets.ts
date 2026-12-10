@@ -362,7 +362,7 @@ export const SCORE_SETS: Record<ScoreSetId, ScoreSet> = {
     },
   },
   v19a: {
-    // 2026-12-10 사장님 결정 — v18a 를 복제하고 일반 질의 두 곳만 바꾼다. 브랜드 질의 분기 값은 v17a 그대로.
+    // 2026-12-10 사장님 결정 — v18a 를 복제하고 출처·링크만 35 → 20 하나만 바꾼다. 브랜드 질의 분기 값은 v17a 그대로.
     brandPositive: 34,
     brandStrong: 48,
     brandBodyUrl: 15,
@@ -389,9 +389,6 @@ export const SCORE_SETS: Record<ScoreSetId, ScoreSet> = {
       neutral: 70,
       negative: 30,
       linkOnlyFloor: 20,
-      // 중립 소개 — 매직바디가 들어간 묶음 안에서 4번째 이하로 소개되면 60.
-      neutralLowerRank: 60,
-      lowerRankFrom: 4,
     },
   },
 };

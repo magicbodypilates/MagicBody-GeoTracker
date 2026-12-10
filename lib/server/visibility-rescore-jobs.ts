@@ -320,8 +320,6 @@ export const RESCORE_JOBS: Record<RescoreJobId, RescoreJob> = {
     workspaceScope: "production",
     // v15 잡 창 시작(KST 2026-09-21 00:00)과 같은 값 — visibility-rescore-jobs.test.ts 가 고정한다.
     storedEvidenceFromUtc: "2026-09-20T15:00:00.000Z",
-    // 「중립 4번째 이하 60」은 KST 2026-11-02 00:00 이후 행에만(사장님 최종 결정). 그 전 중립 70 은 그대로 두고 버전만 19.
-    listRankFromUtc: "2026-11-01T15:00:00.000Z",
   },
 };
 
